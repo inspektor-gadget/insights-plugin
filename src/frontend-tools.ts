@@ -12,6 +12,7 @@ interface ToolContext {
 export interface FrontendTool {
   name: string;
   description: string;
+  readOnlyHint?: boolean;
   inputSchema: Record<string, unknown>;
   execute(args: Record<string, unknown>, context: ToolContext): unknown;
 }
@@ -52,6 +53,7 @@ function targetFor(args: Record<string, unknown>, { clusters }: ToolContext): IG
 const tools: readonly FrontendTool[] = [
   {
     name: 'ig_get_context',
+    readOnlyHint: true,
     description:
       'Discover configured and selected Headlamp clusters and Insights capabilities. Specify a cluster to inspect its agent namespace and up to 20 local result views. Does not connect, capture or navigate.',
     inputSchema,
@@ -103,6 +105,7 @@ const tools: readonly FrontendTool[] = [
   },
   {
     name: 'ig_list_instances',
+    readOnlyHint: true,
     description:
       'List up to 20 persistent gadget instance IDs, images and statuses on the specified Insights target. Does not attach, open a view or return captured data.',
     inputSchema: { ...inputSchema, required: ['cluster'] },
@@ -165,8 +168,10 @@ export function registerInsightsTools(): () => void {
     event => {
       const collect = (event as CustomEvent).detail;
       if (typeof collect !== 'function') return;
-      collect(GADGET_RUNNER_ROUTE, 'Insights gadget runner', []);
-      collect(GADGET_VIEW_ROUTE, 'Results for an existing local gadget view', ['instanceID']);
+      collect(GADGET_RUNNER_ROUTE, 'Insights gadget runner', [], { viewOnly: true });
+      collect(GADGET_VIEW_ROUTE, 'Results for an existing local gadget view', ['instanceID'], {
+        viewOnly: true,
+      });
     },
     options
   );
