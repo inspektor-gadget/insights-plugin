@@ -642,3 +642,6 @@
     }
   };
 })();
+
+// Side-effect-only ES module, loaded when the first WASM transport connects.
+export {};

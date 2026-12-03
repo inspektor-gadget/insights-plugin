@@ -4,9 +4,11 @@ import { useTranslation } from '@kinvolk/headlamp-plugin/lib';
 import { Alert, Box, Button, CircularProgress, IconButton, Typography } from '@mui/material';
 import React, { useCallback, useEffect, useState } from 'react';
 import { checkDeploymentStatus } from '../utils/api-request';
+import type { IGTarget } from '../utils/shared-connection';
 import DeployModal from './DeployModal';
 
-export default function DeploymentBanner({ clusterName }: { clusterName: string }) {
+export default function DeploymentBanner({ target }: { target: IGTarget }) {
+  const clusterName = target.cluster;
   const { t } = useTranslation();
   const [status, setStatus] = useState<IGDeploymentStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -20,14 +22,14 @@ export default function DeploymentBanner({ clusterName }: { clusterName: string 
     setLoading(true);
     setError(null);
     try {
-      const res = await checkDeploymentStatus(clusterName);
+      const res = await checkDeploymentStatus(target);
       setStatus(res);
     } catch (err: any) {
       setError(err?.message || String(err));
     } finally {
       setLoading(false);
     }
-  }, [clusterName]);
+  }, [clusterName, target]);
 
   useEffect(() => {
     checkStatus();
@@ -138,6 +140,7 @@ export default function DeploymentBanner({ clusterName }: { clusterName: string 
         open={deployOpen}
         onClose={handleModalClose}
         clusterName={clusterName}
+        namespace={target.namespace}
         redeploy={modalMode === 'redeploy'}
         undeploy={modalMode === 'undeploy'}
       />

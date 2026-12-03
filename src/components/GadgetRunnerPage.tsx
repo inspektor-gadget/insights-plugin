@@ -18,9 +18,10 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useHistory } from 'react-router-dom';
-import { requestWithTimeout } from '../utils/api-request';
+import { useIGTarget } from '../hooks/useIGSetup';
+import { getInstanceTarget, type IGTarget, requestTarget } from '../utils/shared-connection';
 import DeploymentBanner from './DeploymentBanner';
 import IGPluginProvider from './IGPluginProvider';
 
@@ -67,12 +68,12 @@ function ParamForm({
   );
 }
 
-/** List of currently running gadget instances */
+/** Include old namespaces so a settings change can't strand a running gadget. */
 function RunningInstances({ clusterName }: { clusterName: string }) {
   const { t } = useTranslation();
   const history = useHistory();
   const instanceList = Object.entries(instances as Record<string, GadgetInstanceData>).filter(
-    ([, inst]) => inst.environment === clusterName
+    ([id]) => getInstanceTarget(id)?.cluster === clusterName
   );
 
   if (instanceList.length === 0) return null;
@@ -86,7 +87,7 @@ function RunningInstances({ clusterName }: { clusterName: string }) {
         {instanceList.map(([id, inst]) => {
           const displayName = inst.name || inst.gadgetInfo?.imageName || id;
           const state = inst.running ? t('Running') : t('Stopped');
-          const activate = () => history.push(`/c/${clusterName}/ig/instance/${id}`);
+          const activate = () => history.push(`/c/${encodeURIComponent(clusterName)}/ig/instance/${id}`);
           return (
             <Paper
               key={id}
@@ -119,7 +120,8 @@ function RunningInstances({ clusterName }: { clusterName: string }) {
                   {displayName}
                 </Typography>
                 <Typography variant="caption" color="textSecondary">
-                  {state} &middot; {t('{{count}} events', { count: inst.eventCount ?? 0 })}
+                  {getInstanceTarget(id)?.namespace} &middot; {state} &middot;{' '}
+                  {t('{{count}} events', { count: inst.eventCount ?? 0 })}
                 </Typography>
               </Box>
               <Chip size="small" color={inst.running ? 'success' : 'default'} label={state} />
@@ -132,8 +134,12 @@ function RunningInstances({ clusterName }: { clusterName: string }) {
 }
 
 export default function GadgetRunnerPage() {
+  const target = useIGTarget(K8s.useCluster() || '');
+  return <Runner key={JSON.stringify(target)} target={target} />;
+}
+
+function Runner({ target }: { target: IGTarget }) {
   const { t } = useTranslation();
-  const cluster = K8s.useCluster();
   const history = useHistory();
 
   const [image, setImage] = useState('');
@@ -143,7 +149,12 @@ export default function GadgetRunnerPage() {
   const [paramValues, setParamValues] = useState<Record<string, string>>({});
   const [running, setRunning] = useState(false);
 
-  const clusterName = cluster || '';
+  const clusterName = target.cluster;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   const fetchGadgetInfo = useCallback(async () => {
     if (!image.trim()) return;
@@ -153,9 +164,9 @@ export default function GadgetRunnerPage() {
     setParamValues({});
 
     try {
-      const res = await requestWithTimeout({
+      const res = await requestTarget(target, {
         cmd: 'getGadgetInfo',
-        data: { url: image.trim(), clusterName },
+        data: { url: image.trim() },
       });
       setGadgetInfo(res);
     } catch (err: any) {
@@ -163,7 +174,7 @@ export default function GadgetRunnerPage() {
     } finally {
       setLoading(false);
     }
-  }, [image, clusterName]);
+  }, [image, target]);
 
   const runGadget = useCallback(async () => {
     if (!gadgetInfo) return;
@@ -171,7 +182,7 @@ export default function GadgetRunnerPage() {
     setError(null);
 
     try {
-      const instanceId = `ig-${Date.now()}`;
+      const instanceId = `ig-${crypto.getRandomValues(new Uint32Array(2)).join('-')}`;
       // Build params: only include non-empty values that differ from defaults
       const params: Record<string, string> = {};
       for (const [key, value] of Object.entries(paramValues)) {
@@ -180,19 +191,18 @@ export default function GadgetRunnerPage() {
         }
       }
 
-      const res = await requestWithTimeout({
+      const res = await requestTarget(target, {
         cmd: 'runGadget',
-        data: { image: image.trim(), clusterName, params, id: instanceId },
+        data: { image: image.trim(), params, id: instanceId },
       });
 
-      const resultId = res?.id || instanceId;
-      history.push(`/c/${clusterName}/ig/instance/${resultId}`);
+      if (mounted.current) history.push(`/c/${encodeURIComponent(clusterName)}/ig/instance/${res.id}`);
     } catch (err: any) {
       setError(err?.message || String(err));
     } finally {
       setRunning(false);
     }
-  }, [gadgetInfo, image, clusterName, paramValues, history]);
+  }, [gadgetInfo, image, target, clusterName, paramValues, history]);
 
   const handleParamChange = useCallback((key: string, value: string) => {
     setParamValues(prev => ({ ...prev, [key]: value }));
@@ -203,9 +213,9 @@ export default function GadgetRunnerPage() {
   return (
     <>
       <Box sx={{ maxWidth: 800, mx: 'auto', px: 2, pt: 2 }}>
-        <DeploymentBanner clusterName={clusterName} />
+        <DeploymentBanner target={target} />
       </Box>
-      <IGPluginProvider clusterName={clusterName}>
+      <IGPluginProvider target={target}>
         <Box sx={{ maxWidth: 800, mx: 'auto', p: 2 }}>
           <Typography variant="h5" gutterBottom>
             {t('Run Gadget')}
@@ -292,11 +302,11 @@ export default function GadgetRunnerPage() {
               </Box>
             </Paper>
           )}
-
-          {/* Running instances */}
-          <RunningInstances clusterName={clusterName} />
         </Box>
       </IGPluginProvider>
+      <Box sx={{ maxWidth: 800, mx: 'auto', px: 2 }}>
+        <RunningInstances clusterName={clusterName} />
+      </Box>
     </>
   );
 }

@@ -36,15 +36,19 @@ export interface GadgetPod {
  * must connect to every pod returned here and merge the resulting streams
  * themselves (see MultiIGConnection).
  */
-export async function findGadgetPods(clusterName: string, namespace: string): Promise<GadgetPod[]> {
+export async function findGadgetPods(
+  clusterName: string,
+  namespace: string,
+  signal: AbortSignal
+): Promise<GadgetPod[]> {
   // Use explicit cluster path instead of useCluster=true, which relies on the
   // current route having a cluster context. Project details tabs don't have
   // a cluster in the route, so useCluster would omit the /clusters/ prefix.
-  const path = `/clusters/${clusterName}/api/v1/namespaces/${namespace}/pods?labelSelector=${GADGET_LABEL_KEY}%3D${GADGET_LABEL_VALUE}`;
+  const path = `/clusters/${encodeURIComponent(clusterName)}/api/v1/namespaces/${encodeURIComponent(namespace)}/pods?labelSelector=${GADGET_LABEL_KEY}%3D${GADGET_LABEL_VALUE}`;
 
   const response = await apiRequest(
     path,
-    {},
+    { signal },
     true, // autoLogoutOnAuthError
     false // useCluster — we handle the cluster prefix ourselves
   );
@@ -101,8 +105,8 @@ export function createPortForward(
   clusterName: string,
   namespace: string
 ): PortForwardHandle {
-  const k8sPath = `api/v1/namespaces/${namespace}/pods/${podName}/portforward?ports=${GADGET_PORT}`;
-  const url = `${getWsBaseUrl()}/clusters/${clusterName}/${k8sPath}`;
+  const k8sPath = `api/v1/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(podName)}/portforward?ports=${GADGET_PORT}`;
+  const url = `${getWsBaseUrl()}/clusters/${encodeURIComponent(clusterName)}/${k8sPath}`;
 
   const protocols = [
     'base64.binary.k8s.io',

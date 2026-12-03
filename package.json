@@ -40,7 +40,7 @@
     "build:wasm": "npm run build:go-wasm && VITE_TRANSPORT=wasm vite build --config vite.config.mjs && cp main.wasm.gz dist/main.wasm.gz && npm run copy:locales",
     "copy:locales": "rm -rf dist/locales && cp -r locales dist/locales",
     "generate-manifests": "node scripts/generate-manifests.mjs",
-    "test": "headlamp-plugin test",
+    "test": "UNDER_TEST=true vitest --config vite.config.mjs",
     "format": "headlamp-plugin format",
     "lint": "eslint --cache --no-eslintrc -c .eslintrc.cjs --max-warnings 0 --ext .js,.ts,.tsx src/",
     "tsc": "headlamp-plugin tsc",

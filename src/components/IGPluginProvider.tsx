@@ -4,23 +4,21 @@ import React from 'react';
 import { useIGLanguageSync } from '../hooks/useIGLanguageSync';
 import { useIGSetup } from '../hooks/useIGSetup';
 import { useIGToastBridge } from '../hooks/useIGToastBridge';
+import type { IGTarget } from '../utils/shared-connection';
 
 interface IGPluginProviderProps {
-  clusterName: string;
+  target: IGTarget;
+  requireConnection?: boolean;
   children: React.ReactNode;
 }
 
-/**
- * Initializes the IG library (shared WebSocket, theme bridge, cluster environment)
- * and wraps children. Defers rendering children until the WebSocket is connected
- * so that apiService.request() calls don't race the connection handshake.
- *
- * The WebSocket is a singleton shared across all IG pages — navigating between
- * GadgetRunnerPage and GadgetViewPage reuses the same connection, keeping
- * gadget subscriptions and the instances store intact.
- */
-export default function IGPluginProvider({ clusterName, children }: IGPluginProviderProps) {
-  const { connected, isDark } = useIGSetup(clusterName);
+/** New commands need a connection; a run view can already have buffered output. */
+export default function IGPluginProvider({
+  target,
+  requireConnection = true,
+  children,
+}: IGPluginProviderProps) {
+  const { connected, isDark } = useIGSetup(target);
   const { t } = useTranslation();
 
   // Mirror Headlamp's language into the embedded IG Desktop UI so its strings
@@ -33,7 +31,7 @@ export default function IGPluginProvider({ clusterName, children }: IGPluginProv
   // library mode).
   useIGToastBridge();
 
-  if (!connected) {
+  if (!connected && requireConnection) {
     return (
       <Box
         sx={{ display: 'flex', alignItems: 'center', gap: 1, p: 3 }}

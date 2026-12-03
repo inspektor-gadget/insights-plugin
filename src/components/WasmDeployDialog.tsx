@@ -30,13 +30,14 @@ import {
   deployIG,
   undeployIG,
 } from '../deploy/ig-deploy';
-import { setGadgetNamespace, useGadgetNamespace } from '../utils/plugin-config';
+import { setGadgetNamespace } from '../utils/plugin-config';
 import { resetConnection } from '../utils/shared-connection';
 
 interface WasmDeployDialogProps {
   open: boolean;
   onClose: () => void;
   clusterName: string;
+  namespace: string;
   redeploy?: boolean;
   undeploy?: boolean;
 }
@@ -47,14 +48,14 @@ export default function WasmDeployDialog({
   open,
   onClose,
   clusterName,
+  namespace,
   redeploy = false,
   undeploy = false,
 }: WasmDeployDialogProps) {
   const { t } = useTranslation();
-  const configuredNamespace = useGadgetNamespace(clusterName);
   const [config, setConfig] = useState<DeployConfig>(() => ({
     ...DEFAULT_CONFIG,
-    namespace: configuredNamespace || DEFAULT_CONFIG.namespace,
+    namespace,
   }));
   const [phase, setPhase] = useState<Phase>('form');
   const [progress, setProgress] = useState<DeployProgress | null>(null);
@@ -100,12 +101,11 @@ export default function WasmDeployDialog({
           });
         });
         setGadgetNamespace(clusterName, config.namespace);
-        resetConnection();
       } else {
         await deployIG(config, clusterName, onProgress);
         setGadgetNamespace(clusterName, config.namespace);
-        resetConnection();
       }
+      resetConnection({ cluster: clusterName, namespace: config.namespace });
     } catch (err: any) {
       if (phase !== 'error') {
         setError(err?.message || String(err));

@@ -14,11 +14,8 @@
  */
 import type { DeployConfig } from '../deploy/ig-deploy';
 import { checkIGDeployment, DEFAULT_CONFIG, deployIG, undeployIG } from '../deploy/ig-deploy';
-import {
-  DEFAULT_GADGET_NAMESPACE,
-  getGadgetNamespace,
-  setGadgetNamespace,
-} from '../utils/plugin-config';
+import { setGadgetNamespace } from '../utils/plugin-config';
+import type { IGTarget } from '../utils/shared-connection';
 import { resetConnection } from '../utils/shared-connection';
 import type { GadgetInfo, IGConnection } from './wasm-types';
 
@@ -80,12 +77,12 @@ function flattenObject(obj: Record<string, unknown>, prefix = ''): Record<string
 export class WasmBridge {
   private ig: IGConnection;
   private emit: EmitFn;
-  private clusterName: string;
+  private target: IGTarget;
   private activeGadgets = new Map<string, ActiveGadget>();
-  constructor(ig: IGConnection, emit: EmitFn, clusterName: string) {
+  constructor(ig: IGConnection, emit: EmitFn, target: IGTarget) {
     this.ig = ig;
     this.emit = emit;
-    this.clusterName = clusterName;
+    this.target = target;
   }
 
   /**
@@ -132,7 +129,7 @@ export class WasmBridge {
         this.handleGetRuntimeParams(reqID);
         break;
       case 'checkIGDeployment':
-        this.handleCheckIGDeployment(reqID, data);
+        this.handleCheckIGDeployment(reqID);
         break;
       case 'deployIG':
         this.handleDeployIG(reqID, data);
@@ -220,7 +217,7 @@ export class WasmBridge {
           this.emitMessage({
             type: MessageType.GadgetInfo,
             instanceID,
-            environmentID: this.clusterName,
+            environmentID: this.target.cluster,
             instanceName: info.imageName || data.image,
             data: info,
           });
@@ -274,7 +271,7 @@ export class WasmBridge {
           this.emitMessage({
             type: MessageType.GadgetInfo,
             instanceID,
-            environmentID: this.clusterName,
+            environmentID: this.target.cluster,
             instanceName: data.instanceName,
             data: info,
             attached: true,
@@ -371,9 +368,8 @@ export class WasmBridge {
   }
 
   /** Check IG deployment status via K8s API. */
-  private handleCheckIGDeployment(reqID: string, data: any): void {
-    const cluster = data?.clusterName || this.clusterName;
-    const namespace = data?.namespace || getGadgetNamespace(cluster);
+  private handleCheckIGDeployment(reqID: string): void {
+    const { cluster, namespace } = this.target;
     checkIGDeployment(cluster, namespace)
       .then(status => this.sendResponse(reqID, status))
       .catch(err => this.sendError(reqID, err.message || String(err)));
@@ -381,10 +377,9 @@ export class WasmBridge {
 
   /** Deploy/undeploy IG via pre-rendered manifests + Headlamp ApiProxy. */
   private handleDeployIG(reqID: string, data: any): void {
-    const cluster = data?.clusterName || this.clusterName;
+    const { cluster, namespace } = this.target;
     const isUndeploy = !!data?.undeploy;
     const isRedeploy = !!data?.redeploy;
-    const namespace = data?.namespace || DEFAULT_GADGET_NAMESPACE;
 
     const deploymentId = `wasm-${Date.now()}`;
 
@@ -457,12 +452,11 @@ export class WasmBridge {
             });
           });
           setGadgetNamespace(cluster, namespace);
-          resetConnection();
         } else {
           await deployIG(config, cluster, onProgress);
           setGadgetNamespace(cluster, namespace);
-          resetConnection();
         }
+        resetConnection(this.target);
       } catch (err: any) {
         this.emitMessage({
           type: MessageType.DeployError,
@@ -487,7 +481,7 @@ export class WasmBridge {
         type: MessageType.DataArray,
         instanceID,
         datasourceID: dsID,
-        environmentID: this.clusterName,
+        environmentID: this.target.cluster,
         data: rawData.map(item =>
           typeof item === 'object' && item !== null
             ? flattenObject(item as Record<string, unknown>)
@@ -503,7 +497,7 @@ export class WasmBridge {
         type: MessageType.DataEvent,
         instanceID,
         datasourceID: dsID,
-        environmentID: this.clusterName,
+        environmentID: this.target.cluster,
         data: event,
       });
     }
