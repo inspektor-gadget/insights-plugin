@@ -101,7 +101,7 @@ execSync(`rm -f "${tarballPath}"`);
 console.log("Rewriting react wrapper imports...");
 const reactSrc = join(VENDOR_DIR, "react", "src");
 
-for (const filename of ["index.ts", "IGProvider.tsx"]) {
+for (const filename of ["index.ts", "IGProvider.tsx", "SvelteWrapper.tsx"]) {
   const filepath = join(reactSrc, filename);
   if (existsSync(filepath)) {
     let content = readFileSync(filepath, "utf8");
