@@ -4,7 +4,7 @@ import React, { useCallback, useRef, useState } from 'react';
 import CellContextMenu from './CellContextMenu';
 import ProjectGadgetTab from './ProjectGadgetTab';
 
-const GADGET_IMAGE = 'ghcr.io/inspektor-gadget/gadget/top_cuda_memory:latest';
+const GADGET_IMAGE = 'top_cuda_memory';
 
 /**
  * Per-datasource and per-field annotations passed to the OCI operator at

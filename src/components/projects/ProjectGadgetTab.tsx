@@ -221,7 +221,6 @@ function Collector({
 
       // Derive a stable, locale-independent slug from the gadget image name.
       // This ensures the instance ID remains consistent regardless of UI language.
-      // Example: 'ghcr.io/inspektor-gadget/gadget/top_cuda_memory:latest' → 'top_cuda_memory'
       const slug = (gadgetImage.split('/').pop()?.split(':')[0] ?? 'gadget')
         .toLowerCase()
         .replace(/[^a-z0-9_-]/g, '-');

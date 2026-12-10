@@ -3,7 +3,7 @@ import { useTranslation } from '@kinvolk/headlamp-plugin/lib';
 import React from 'react';
 import ProjectGadgetTab from './ProjectGadgetTab';
 
-const GADGET_IMAGE = 'ghcr.io/inspektor-gadget/gadget/trace_tcp:latest';
+const GADGET_IMAGE = 'trace_tcp';
 
 const EMBEDDED_VIEW_CONFIG: ViewConfig = {
   inspector: false,

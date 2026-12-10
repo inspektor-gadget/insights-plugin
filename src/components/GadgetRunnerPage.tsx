@@ -228,7 +228,7 @@ function Runner({ target }: { target: IGTarget }) {
           <Box sx={{ display: 'flex', gap: 1, mb: 2 }}>
             <TextField
               label={t('Gadget Image')}
-              placeholder="ghcr.io/inspektor-gadget/gadget/trace_exec:latest"
+              placeholder="trace_exec"
               value={image}
               onChange={e => setImage(e.target.value)}
               onKeyDown={e => {

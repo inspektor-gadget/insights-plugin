@@ -9,7 +9,7 @@ import { GADGET_ACTIONS, type GadgetAction } from './gadget-actions';
 import GadgetModal from './GadgetModal';
 import ProjectGadgetTab from './ProjectGadgetTab';
 
-const GADGET_IMAGE = 'ghcr.io/inspektor-gadget/gadget/top_process:latest';
+const GADGET_IMAGE = 'top_process';
 
 const EMBEDDED_VIEW_CONFIG: ViewConfig = {
   statusBar: false,

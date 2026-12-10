@@ -3,7 +3,7 @@ import { useTranslation } from '@kinvolk/headlamp-plugin/lib';
 import React from 'react';
 import ProjectGadgetTab from './ProjectGadgetTab';
 
-const GADGET_IMAGE = 'ghcr.io/inspektor-gadget/gadget/profile_cuda:latest';
+const GADGET_IMAGE = 'profile_cuda';
 
 const EMBEDDED_VIEW_CONFIG: ViewConfig = {
   statusBar: true,
