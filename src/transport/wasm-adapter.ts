@@ -81,7 +81,7 @@ export class WasmTransportAdapter {
       // parallel. A single pod failing to connect must not fail the whole
       // connection — we only need at least one working connection.
       const results = await Promise.allSettled(
-        pods.map(pod => this.connectToPod(pod.name, pod.nodeName, namespace))
+        pods.map(pod => this.connectToPod(pod.name, pod.nodeName))
       );
       if (signal.aborted) return;
 
@@ -133,14 +133,10 @@ export class WasmTransportAdapter {
   /** Create a port-forward + WASM IGConnection for a single pod. */
   private connectToPod(
     podName: string,
-    nodeName: string,
-    namespace: string
+    nodeName: string
   ): Promise<{ podName: string; nodeName: string; ig: IGConnection }> {
     return new Promise((resolve, reject) => {
-      // Create port-forward WebSocket (synchronous — returns socket in
-      // CONNECTING state so wrapWebSocket can register its onopen handler
-      // before the socket opens)
-      const handle = createPortForward(podName, this.target.cluster, namespace);
+      const handle = createPortForward(podName, this.target.cluster, this.target.namespace);
       this.podLinks.push({ podName, handle });
 
       let settled = false;
@@ -156,18 +152,6 @@ export class WasmTransportAdapter {
         }
       }, POD_CONNECT_TIMEOUT_MS);
 
-      // Register onerror on the port-forward socket to detect connection death
-      handle.socket.onerror = (event: Event) => {
-        console.error(`[IG WASM] Port-forward socket error for pod ${podName}:`, event);
-        if (!settled) {
-          settled = true;
-          clearTimeout(timeoutTimer);
-          reject(event);
-          return;
-        }
-        this.handlePodDisconnect(podName);
-      };
-
       // The port-forward can close before the Go handshake finishes.
       const onClose = () => {
         if (!settled) {
@@ -178,7 +162,7 @@ export class WasmTransportAdapter {
           this.handlePodDisconnect(podName);
         }
       };
-      handle.socket.onclose = onClose;
+      handle.socket.addEventListener('close', onClose);
 
       const ig: IGConnection = window.wrapWebSocket(handle.socket, {
         onReady: () => {

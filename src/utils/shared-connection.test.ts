@@ -21,8 +21,7 @@ vi.mock('../transport/wasm-loader', () => ({ loadWasm: async () => {} }));
 vi.mock('../deploy/ig-deploy', () => ({}));
 vi.mock('./plugin-config', () => ({}));
 
-class Pod {
-  onclose?: () => void;
+class Pod extends EventTarget {
   cancel = vi.fn();
   listGadgetInstances = vi.fn<IGConnection['listGadgetInstances']>();
   events?: RunGadgetCallbacks;
@@ -94,7 +93,7 @@ describe.each([
       const podA = podFor(a);
       const podB = podFor(b);
       podB.events!.onData('rows', { value: 'B' });
-      podB.onclose!();
+      podB.dispatchEvent(new Event('close'));
       await expect(readB).rejects.toThrow('connection lost');
       expect(statusB).toHaveBeenLastCalledWith(false);
       expect(statusA).toHaveBeenLastCalledWith(true);
