@@ -5,16 +5,14 @@
  * Usage: node scripts/generate-manifests.mjs [--version <chartVersion>]
  * Requires: helm CLI
  */
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { writeFileSync, mkdirSync } from 'fs';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-const CHART_REPO = 'gadget';
-const CHART_REPO_URL = 'https://inspektor-gadget.github.io/charts';
-const CHART_NAME = 'gadget/gadget';
+const CHART_NAME = 'oci://ghcr.io/inspektor-gadget/inspektor-gadget/charts/gadget';
 const DEFAULT_NAMESPACE = 'gadget';
 const RELEASE_NAME = 'gadget';
 
@@ -22,37 +20,17 @@ const RELEASE_NAME = 'gadget';
 const versionIdx = process.argv.indexOf('--version');
 const chartVersion = versionIdx !== -1 ? process.argv[versionIdx + 1] : '';
 
-function run(cmd) {
-  return execSync(cmd, { encoding: 'utf-8', timeout: 120_000 }).trim();
+function helm(...args) {
+  return execFileSync('helm', args, { encoding: 'utf-8', timeout: 120_000 }).trim();
 }
 
-// Ensure repo is added
-try {
-  run(`helm repo add ${CHART_REPO} ${CHART_REPO_URL} 2>/dev/null`);
-} catch {
-  // Already added
-}
-run(`helm repo update ${CHART_REPO}`);
-
-// Build helm template command
-let helmCmd = `helm template ${RELEASE_NAME} ${CHART_NAME} --namespace ${DEFAULT_NAMESPACE} --include-crds`;
-if (chartVersion) {
-  helmCmd += ` --version ${chartVersion}`;
-}
-
-console.log(`Running: ${helmCmd}`);
-const rawYaml = run(helmCmd);
-
-// Get chart version from metadata
-let showCmd = `helm show chart ${CHART_NAME}`;
-if (chartVersion) {
-  showCmd += ` --version ${chartVersion}`;
-}
-const chartMeta = run(showCmd);
+const chartMeta = helm('show', 'chart', CHART_NAME, ...(chartVersion ? ['--version', chartVersion] : []));
 const versionMatch = chartMeta.match(/^appVersion:\s*(.+)$/m);
 const appVersion = versionMatch ? versionMatch[1].replace(/['"]/g, '') : 'unknown';
 const chartVersionMatch = chartMeta.match(/^version:\s*(.+)$/m);
 const resolvedChartVersion = chartVersionMatch ? chartVersionMatch[1].trim() : 'unknown';
+const rawYaml = helm('template', RELEASE_NAME, CHART_NAME, '--version', resolvedChartVersion,
+  '--namespace', DEFAULT_NAMESPACE, '--include-crds');
 
 // Split multi-document YAML into individual documents
 const documents = rawYaml
