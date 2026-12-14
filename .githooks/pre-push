@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "Running pre-push checks..."
+
+npx prettier --config package.json --check src
+npm run lint
+npx tsc --noEmit
