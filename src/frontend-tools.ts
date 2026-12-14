@@ -41,7 +41,9 @@ function targetFor(args: Record<string, unknown>, { clusters }: ToolContext): IG
     cluster.length > MAX_CLUSTER_LENGTH ||
     !clusters.includes(cluster)
   ) {
-    throw new Error('Specify one configured cluster. Insights settings supply its agent namespace.');
+    throw new Error(
+      'Specify one configured cluster. Insights settings supply its agent namespace.'
+    );
   }
   const namespace = getGadgetNamespace(cluster);
   if (namespace.length > 63 || !/^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/.test(namespace)) {

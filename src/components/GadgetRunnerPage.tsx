@@ -87,7 +87,8 @@ function RunningInstances({ clusterName }: { clusterName: string }) {
         {instanceList.map(([id, inst]) => {
           const displayName = inst.name || inst.gadgetInfo?.imageName || id;
           const state = inst.running ? t('Running') : t('Stopped');
-          const activate = () => history.push(`/c/${encodeURIComponent(clusterName)}/ig/instance/${id}`);
+          const activate = () =>
+            history.push(`/c/${encodeURIComponent(clusterName)}/ig/instance/${id}`);
           return (
             <Paper
               key={id}
@@ -153,7 +154,9 @@ function Runner({ target }: { target: IGTarget }) {
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+    };
   }, []);
 
   const fetchGadgetInfo = useCallback(async () => {
@@ -196,7 +199,8 @@ function Runner({ target }: { target: IGTarget }) {
         data: { image: image.trim(), params, id: instanceId },
       });
 
-      if (mounted.current) history.push(`/c/${encodeURIComponent(clusterName)}/ig/instance/${res.id}`);
+      if (mounted.current)
+        history.push(`/c/${encodeURIComponent(clusterName)}/ig/instance/${res.id}`);
     } catch (err: any) {
       setError(err?.message || String(err));
     } finally {

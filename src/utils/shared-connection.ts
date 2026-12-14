@@ -262,9 +262,13 @@ function asError(error: unknown) {
 }
 
 function isCommandReply(value: unknown): value is CommandReply {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    && (!('id' in value) || typeof value.id === 'string')
-    && (!('deploymentId' in value) || typeof value.deploymentId === 'string');
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    (!('id' in value) || typeof value.id === 'string') &&
+    (!('deploymentId' in value) || typeof value.deploymentId === 'string')
+  );
 }
 
 function keyFor({ cluster, namespace }: IGTarget, wasm: boolean) {
@@ -300,22 +304,34 @@ function initializeUI() {
         const owner = ownerOf(data?.id);
         const cluster = data?.kubeContext ?? data?.clusterName;
         // getChartValues is an instance-independent read from the legacy backend.
-        const target = owner?.target ?? (cluster || cmd === 'getChartValues'
-          ? { cluster: cluster || '', namespace: data?.namespace || '' }
-          : undefined);
+        const target =
+          owner?.target ??
+          (cluster || cmd === 'getChartValues'
+            ? { cluster: cluster || '', namespace: data?.namespace || '' }
+            : undefined);
         if (!target) throw new Error(`Cannot determine the Insights target for ${cmd}`);
-        const response = (success: boolean, value: unknown) => emitToUI?.(JSON.stringify({
-          type: 1, reqID, success, ...(success ? { data: value } : { error: String(value) }),
-        }));
+        const response = (success: boolean, value: unknown) =>
+          emitToUI?.(
+            JSON.stringify({
+              type: 1,
+              reqID,
+              success,
+              ...(success ? { data: value } : { error: String(value) }),
+            })
+          );
         requestTarget(target, { cmd, data }).then(
-          value => response(true, value), err => response(false, err)
+          value => response(true, value),
+          err => response(false, err)
         );
       },
     },
   });
 }
 
-export function subscribeConnectionStatus(target: IGTarget, callback: (connected: boolean) => void) {
+export function subscribeConnectionStatus(
+  target: IGTarget,
+  callback: (connected: boolean) => void
+) {
   initializeUI();
   return connection(target).subscribe(callback);
 }
@@ -326,8 +342,12 @@ export function requestTarget(target: IGTarget, command: Command): Promise<Comma
   if (command.cmd === 'stopInstance' || command.cmd === 'detachInstance') {
     const id = data?.id;
     const owner = ownerOf(id);
-    if (typeof id !== 'string' || !owner || owner.target.cluster !== target.cluster ||
-        owner.target.namespace !== target.namespace) {
+    if (
+      typeof id !== 'string' ||
+      !owner ||
+      owner.target.cluster !== target.cluster ||
+      owner.target.namespace !== target.namespace
+    ) {
       return Promise.reject(new Error('Instance does not belong to this Insights target'));
     }
     // A buffered, completed run has nothing to stop. A fresh connection may
@@ -354,7 +374,10 @@ export async function listInstances(
   // command. Always use the directly targeted pod connection for headless reads.
   const result = await connection(target, true).request({ cmd: 'listInstances' }, signal);
   const rows = result.gadgetInstances;
-  if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== 'object' || Array.isArray(row))) {
+  if (
+    !Array.isArray(rows) ||
+    rows.some(row => !row || typeof row !== 'object' || Array.isArray(row))
+  ) {
     throw new Error('Invalid Insights instance list');
   }
   return rows;

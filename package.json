@@ -3,7 +3,7 @@
   "version": "0.3.2",
   "description": "Insights plugin for Headlamp",
   "igDesktop": {
-    "frontendLibVersion": "v0.4.7"
+    "frontendLibVersion": "v0.4.8"
   },
   "headlamp": {
     "enabledByDefault": false,
@@ -54,7 +54,7 @@
   },
   "dependencies": {
     "@inspektor-gadget/ig-desktop": "file:vendor/ig-desktop",
-    "svelte": "5.56.8",
+    "svelte": "5.57.3",
     "yaml": "^2.9.0"
   },
   "overrides": {

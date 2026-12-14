@@ -359,7 +359,12 @@ function Collector({
       const id = instanceRef.current;
       if (!id) return false;
       const stop = async (): Promise<boolean> => {
-        const stopped = await stopAndRemoveGadget(id, { notify, retry: () => { void stop(); } });
+        const stopped = await stopAndRemoveGadget(id, {
+          notify,
+          retry: () => {
+            void stop();
+          },
+        });
         if (stopped && instanceRef.current === id) {
           instanceRef.current = null;
           setInstanceId(null);
@@ -601,7 +606,7 @@ function Collector({
             onClick={async () => {
               // Restart: suppress the stop success toast (a new run
               // starts immediately) but still surface stop failures.
-              if (await stopGadget('error-only') && mounted.current) {
+              if ((await stopGadget('error-only')) && mounted.current) {
                 if (settingsChanged) pin(undefined);
                 else runGadget();
               }

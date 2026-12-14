@@ -18,7 +18,9 @@ export function useIGSetup(target: IGTarget): { connected: boolean; isDark: bool
   // Ensure the shared connection exists and subscribe to its status
   useEffect(() => {
     if (!target.cluster) return;
-    return subscribeConnectionStatus(target, connected => setConnectedTarget(connected ? target : undefined));
+    return subscribeConnectionStatus(target, connected =>
+      setConnectedTarget(connected ? target : undefined)
+    );
   }, [target]);
 
   // Seed the cluster as an IG environment
