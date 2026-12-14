@@ -1,3 +1,6 @@
+export const GADGET_RUNNER_ROUTE = 'ig-runner';
+export const GADGET_VIEW_ROUTE = 'ig-gadget-view';
+
 /** Map resource type → Headlamp route pattern */
 export function resourceRoute(
   clusterName: string,

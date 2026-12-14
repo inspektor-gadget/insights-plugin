@@ -14,7 +14,7 @@
  * Implements the same ITransportAdapter interface as WebSocketAdapter,
  * so it can be used as a drop-in replacement in shared-connection.ts.
  */
-import { getGadgetNamespace } from '../utils/plugin-config';
+import type { IGTarget } from '../utils/shared-connection';
 import { MultiIGConnection } from './multi-connection';
 import { createPortForward, findGadgetPods, type PortForwardHandle } from './pod-discovery';
 import { WasmBridge } from './wasm-bridge';
@@ -30,11 +30,10 @@ interface PodLink {
 const POD_CONNECT_TIMEOUT_MS = 15000;
 
 export class WasmTransportAdapter {
-  private clusterName: string;
+  private readonly lifetime = new AbortController();
   private messageHandler: ((message: string) => void) | null = null;
   private connectionHandler: ((connected: boolean) => void) | null = null;
   private _connected = false;
-  private _gadgetNamespace: string | null = null;
   private podLinks: PodLink[] = [];
   private multiConnection: MultiIGConnection | null = null;
   private bridge: WasmBridge | null = null;
@@ -49,34 +48,29 @@ export class WasmTransportAdapter {
   /** Prevents overlapping checkHealth() calls from stacking redundant probes/goroutines. */
   private healthCheckInFlight = false;
 
-  constructor(clusterName: string) {
-    this.clusterName = clusterName;
-  }
+  constructor(private readonly target: IGTarget) {}
 
   get connected(): boolean {
     return this._connected;
-  }
-
-  /** The namespace used for the most recent (or current) connection attempt. */
-  get gadgetNamespace(): string | null {
-    return this._gadgetNamespace;
   }
 
   async connect(): Promise<void> {
     try {
       this.deadDuringConnect.clear();
 
-      // Step 1: Load WASM binary (singleton — fast on subsequent calls)
+      const { signal } = this.lifetime;
+      if (signal.aborted) return;
       await loadWasm();
+      if (signal.aborted) return;
 
       // Step 2: Find all gadget pods (one per node) in the configured
       // namespace (defaults to "gadget")
-      const namespace = getGadgetNamespace(this.clusterName);
-      this._gadgetNamespace = namespace;
+      const { cluster: clusterName, namespace } = this.target;
       console.log(
-        `[IG WASM] Finding gadget pods for cluster "${this.clusterName}" in namespace "${namespace}"...`
+        `[IG WASM] Finding gadget pods for cluster "${clusterName}" in namespace "${namespace}"...`
       );
-      const pods = await findGadgetPods(this.clusterName, namespace);
+      const pods = await findGadgetPods(clusterName, namespace, signal);
+      if (signal.aborted) return;
       console.log(
         `[IG WASM] Found ${pods.length} gadget pod(s): ${pods
           .map(p => `${p.name}@${p.nodeName}`)
@@ -87,8 +81,9 @@ export class WasmTransportAdapter {
       // parallel. A single pod failing to connect must not fail the whole
       // connection — we only need at least one working connection.
       const results = await Promise.allSettled(
-        pods.map(pod => this.connectToPod(pod.name, pod.nodeName, namespace))
+        pods.map(pod => this.connectToPod(pod.name, pod.nodeName))
       );
+      if (signal.aborted) return;
 
       const connections: Array<{ podName: string; nodeName: string; ig: IGConnection }> = [];
       for (let i = 0; i < results.length; i++) {
@@ -124,7 +119,7 @@ export class WasmTransportAdapter {
         (message: string) => {
           this.messageHandler?.(message);
         },
-        this.clusterName
+        this.target
       );
 
       this._connected = true;
@@ -138,14 +133,10 @@ export class WasmTransportAdapter {
   /** Create a port-forward + WASM IGConnection for a single pod. */
   private connectToPod(
     podName: string,
-    nodeName: string,
-    namespace: string
+    nodeName: string
   ): Promise<{ podName: string; nodeName: string; ig: IGConnection }> {
     return new Promise((resolve, reject) => {
-      // Create port-forward WebSocket (synchronous — returns socket in
-      // CONNECTING state so wrapWebSocket can register its onopen handler
-      // before the socket opens)
-      const handle = createPortForward(podName, this.clusterName, namespace);
+      const handle = createPortForward(podName, this.target.cluster, this.target.namespace);
       this.podLinks.push({ podName, handle });
 
       let settled = false;
@@ -161,17 +152,17 @@ export class WasmTransportAdapter {
         }
       }, POD_CONNECT_TIMEOUT_MS);
 
-      // Register onerror on the port-forward socket to detect connection death
-      handle.socket.onerror = (event: Event) => {
-        console.error(`[IG WASM] Port-forward socket error for pod ${podName}:`, event);
+      // The port-forward can close before the Go handshake finishes.
+      const onClose = () => {
         if (!settled) {
           settled = true;
           clearTimeout(timeoutTimer);
-          reject(event);
-          return;
+          reject(new Error(`Connection closed before ready for pod ${podName}`));
+        } else if (!this.lifetime.signal.aborted) {
+          this.handlePodDisconnect(podName);
         }
-        this.handlePodDisconnect(podName);
       };
+      handle.socket.addEventListener('close', onClose);
 
       const ig: IGConnection = window.wrapWebSocket(handle.socket, {
         onReady: () => {
@@ -192,16 +183,7 @@ export class WasmTransportAdapter {
           }
           this.handlePodDisconnect(podName);
         },
-        onClose: () => {
-          console.log(`[IG WASM] Connection closed for pod ${podName}`);
-          if (!settled) {
-            settled = true;
-            clearTimeout(timeoutTimer);
-            reject(new Error(`Connection closed before ready for pod ${podName}`));
-            return;
-          }
-          this.handlePodDisconnect(podName);
-        },
+        onClose,
       });
     });
   }
@@ -215,16 +197,22 @@ export class WasmTransportAdapter {
    * recorded so `connect()` can exclude it once all attempts settle.
    */
   private handlePodDisconnect(podName: string): void {
-    this.podLinks = this.podLinks.filter(link => link.podName !== podName);
+    const link = this.podLinks.find(link => link.podName === podName);
+    if (!link) return;
+    this.podLinks = this.podLinks.filter(item => item !== link);
+    link.handle.cancel();
 
     if (!this.multiConnection) {
       this.deadDuringConnect.add(podName);
       return;
     }
 
-    this.multiConnection.removePod(podName);
-    if (this.multiConnection.size === 0) {
+    if (this.multiConnection.size === 1) {
+      // No pod can answer. Reject pending requests instead of delivering the
+      // aggregator's synthetic ready/done callbacks for a partial response.
       this.handleDisconnect();
+    } else {
+      this.multiConnection.removePod(podName);
     }
   }
 
@@ -258,8 +246,6 @@ export class WasmTransportAdapter {
       }
       for (const podName of deadPods) {
         console.warn(`[IG WASM] Pod ${podName} failed health check — treating as disconnected`);
-        const link = this.podLinks.find(l => l.podName === podName);
-        link?.handle.cancel();
       }
       // Any pod dying is treated as a full disconnect rather than silently
       // continuing against the surviving pods: gadget results are supposed
@@ -292,25 +278,22 @@ export class WasmTransportAdapter {
   }
 
   disconnect(): void {
-    for (const link of this.podLinks) {
-      link.handle.cancel();
-    }
-    this.podLinks = [];
+    this.lifetime.abort();
     this.handleDisconnect();
   }
 
   private handleDisconnect(): void {
-    this.bridge?.destroy();
+    const bridge = this.bridge;
+    const links = this.podLinks;
     this.bridge = null;
     this.multiConnection = null;
-    for (const link of this.podLinks) {
-      link.handle.cancel();
-    }
     this.podLinks = [];
-
     if (this._connected) {
       this._connected = false;
       this.connectionHandler?.(false);
     }
+    // Invalidate pending requests before stop callbacks can report success.
+    bridge?.destroy();
+    for (const link of links) link.handle.cancel();
   }
 }

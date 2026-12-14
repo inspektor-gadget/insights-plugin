@@ -1,37 +1,32 @@
 import { environments } from '@inspektor-gadget/ig-desktop/frontend';
 import { useTheme } from '@mui/material/styles';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useGadgetNamespace } from '../utils/plugin-config';
-import { getSharedConnection, subscribeConnectionStatus } from '../utils/shared-connection';
+import { type IGTarget, subscribeConnectionStatus } from '../utils/shared-connection';
 import { bridgeTheme } from '../utils/theme-bridge';
 
-/**
- * Shared hook that initializes the IG library for a given cluster:
- * - Ensures the shared connection exists and subscribes to its status
- * - Seeds the cluster as an IG environment
- * - Bridges MUI theme to IG CSS variables
- * - Derives isDark from the MUI theme
- *
- * The effect also re-runs when the cluster's configured gadget namespace
- * changes, so editing the namespace in the plugin Settings tears down the
- * stale connection and reconnects to the new namespace immediately.
- */
-export function useIGSetup(clusterName: string): { connected: boolean; isDark: boolean } {
+export function useIGTarget(cluster: string): IGTarget {
+  const namespace = useGadgetNamespace(cluster);
+  return useMemo(() => ({ cluster, namespace }), [cluster, namespace]);
+}
+
+export function useIGSetup(target: IGTarget): { connected: boolean; isDark: boolean } {
   const muiTheme = useTheme();
-  const [connected, setConnected] = useState(false);
-  const gadgetNamespace = useGadgetNamespace(clusterName);
+  const [connectedTarget, setConnectedTarget] = useState<IGTarget>();
+  const clusterName = target.cluster;
 
   // Ensure the shared connection exists and subscribe to its status
   useEffect(() => {
-    if (!clusterName) return;
-    getSharedConnection(clusterName);
-    return subscribeConnectionStatus(setConnected);
-  }, [clusterName, gadgetNamespace]);
+    if (!target.cluster) return;
+    return subscribeConnectionStatus(target, connected =>
+      setConnectedTarget(connected ? target : undefined)
+    );
+  }, [target]);
 
   // Seed the cluster as an IG environment
   useEffect(() => {
     if (!clusterName) return;
-    (environments as any)[clusterName] = {
+    environments[clusterName] = {
       id: clusterName,
       name: clusterName,
       runtime: 'k8s',
@@ -46,5 +41,5 @@ export function useIGSetup(clusterName: string): { connected: boolean; isDark: b
 
   const isDark = muiTheme.palette?.mode === 'dark';
 
-  return { connected, isDark };
+  return { connected: connectedTarget === target, isDark };
 }

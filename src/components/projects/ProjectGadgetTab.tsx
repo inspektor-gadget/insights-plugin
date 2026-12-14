@@ -13,11 +13,11 @@ import { Alert, Box, Button, CircularProgress, Paper, Typography } from '@mui/ma
 import { useSnackbar } from 'notistack';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useIGLanguageSync } from '../../hooks/useIGLanguageSync';
-import { useIGSetup } from '../../hooks/useIGSetup';
+import { useIGSetup, useIGTarget } from '../../hooks/useIGSetup';
 import { useIGToastBridge } from '../../hooks/useIGToastBridge';
-import { requestWithTimeout } from '../../utils/api-request';
 import { applyInstanceColumnDefaults } from '../../utils/gadget-columns';
 import { registerK8sAnnotations } from '../../utils/k8s-annotations';
+import { type IGTarget, requestTarget } from '../../utils/shared-connection';
 import DeployModal from '../DeployModal';
 
 const CONNECTION_TIMEOUT_MS = 10_000;
@@ -65,7 +65,33 @@ interface ProjectGadgetTabProps {
  * Handles connection setup inline (instead of using IGPluginProvider)
  * so we can show a helpful timeout message rather than spinning forever.
  */
-export default function ProjectGadgetTab({
+export default function ProjectGadgetTab(props: ProjectGadgetTabProps) {
+  // Keep the collector's pin only for this project and gadget, not for the
+  // next project that happens to re-use the same mounted tab.
+  const { project, gadgetImage } = props;
+  const key = JSON.stringify([project.id, project.clusters[0], project.namespaces, gadgetImage]);
+  return <ProjectCollector key={key} {...props} />;
+}
+
+function ProjectCollector(props: ProjectGadgetTabProps) {
+  const configured = useIGTarget(props.project.clusters[0] || '');
+  const [active, pin] = useState<IGTarget>();
+  const target = active?.cluster === configured.cluster ? active : configured;
+  return (
+    <Collector
+      key={JSON.stringify(target)}
+      {...props}
+      target={target}
+      settingsChanged={target.namespace !== configured.namespace}
+      pin={pin}
+    />
+  );
+}
+
+function Collector({
+  target,
+  settingsChanged,
+  pin,
   project,
   gadgetImage,
   gadgetLabel,
@@ -76,10 +102,14 @@ export default function ProjectGadgetTab({
   extraParams,
   defaultHiddenFields,
   fieldDescriptions,
-}: ProjectGadgetTabProps) {
+}: ProjectGadgetTabProps & {
+  target: IGTarget;
+  settingsChanged: boolean;
+  pin: (target?: IGTarget) => void;
+}) {
   const { t } = useTranslation();
-  const clusterName = project.clusters[0] || '';
-  const { connected, isDark } = useIGSetup(clusterName);
+  const clusterName = target.cluster;
+  const { connected, isDark } = useIGSetup(target);
   const { enqueueSnackbar, closeSnackbar } = useSnackbar();
 
   // Mirror Headlamp's language into the embedded IG Desktop UI.
@@ -102,6 +132,7 @@ export default function ProjectGadgetTab({
   );
 
   const instanceRef = useRef<string | null>(null);
+  const mounted = useRef(true);
   const prevConnected = useRef(false);
 
   // Capture enqueueSnackbar in a ref so the async unmount cleanup
@@ -129,9 +160,10 @@ export default function ProjectGadgetTab({
       setError(null);
       setInstanceId(null);
       instanceRef.current = null;
+      pin(undefined);
     }
     prevConnected.current = connected;
-  }, [connected]);
+  }, [connected, pin]);
 
   // Connection timeout
   useEffect(() => {
@@ -152,9 +184,8 @@ export default function ProjectGadgetTab({
     setChecking(true);
     setError(null);
     try {
-      const res = await requestWithTimeout({
+      const res = await requestTarget(target, {
         cmd: 'checkIGDeployment',
-        data: { clusterName },
       });
       setDeployStatus(res);
     } catch (err: any) {
@@ -162,17 +193,19 @@ export default function ProjectGadgetTab({
     } finally {
       setChecking(false);
     }
-  }, [clusterName]);
+  }, [clusterName, target]);
 
   const runGadget = useCallback(async () => {
     if (!clusterName) return;
+    pin(target);
     setStarting(true);
     setError(null);
     try {
-      const info: GadgetInfo = await requestWithTimeout({
+      const info: GadgetInfo = await requestTarget(target, {
         cmd: 'getGadgetInfo',
-        data: { url: gadgetImage, clusterName },
+        data: { url: gadgetImage },
       });
+      if (!mounted.current) return;
 
       // Find a namespace-related param and set it to project namespaces
       const params: Record<string, string> = {};
@@ -188,11 +221,11 @@ export default function ProjectGadgetTab({
 
       // Derive a stable, locale-independent slug from the gadget image name.
       // This ensures the instance ID remains consistent regardless of UI language.
-      // Example: 'ghcr.io/inspektor-gadget/gadget/top_cuda_memory:latest' → 'top_cuda_memory'
       const slug = (gadgetImage.split('/').pop()?.split(':')[0] ?? 'gadget')
         .toLowerCase()
         .replace(/[^a-z0-9_-]/g, '-');
-      const id = `project-${project.id}-${slug}-${Date.now()}`;
+      const suffix = crypto.getRandomValues(new Uint32Array(2)).join('-');
+      const id = `project-${project.id}-${slug}-${suffix}`;
       // The gRPC backend (non-WASM) requires a canonical 32-hex-char
       // instance ID for stop/remove. When we pass a friendly string as
       // `id`, the backend treats it as a *name* and returns its own
@@ -200,25 +233,34 @@ export default function ProjectGadgetTab({
       // friendly string for `removeInstance` would fail with
       // "invalid gadget instance id". The WASM bridge echoes the local
       // id back as `{ id }`, so the same code path works there too.
-      const res = await requestWithTimeout({
+      const res = await requestTarget(target, {
         cmd: 'runGadget',
-        data: { image: gadgetImage, clusterName, params, id },
+        data: { image: gadgetImage, params, id },
       });
-      const instanceID = res?.id || id;
-      await applyInstanceColumnDefaults(instances as any, instanceID, {
+      const instanceID = res.id;
+      if (typeof instanceID !== 'string') throw new Error('Missing Insights instance ID');
+      if (!mounted.current) {
+        await requestTarget(target, { cmd: 'stopInstance', data: { id: instanceID } });
+        delete instances[instanceID];
+        return;
+      }
+      instanceRef.current = instanceID;
+      await applyInstanceColumnDefaults(instances, instanceID, {
         hiddenFields: defaultHiddenFields,
         descriptions: fieldDescriptions,
       });
 
-      instanceRef.current = instanceID;
       setInstanceId(instanceID);
     } catch (err: any) {
+      if (mounted.current && !instanceRef.current) pin(undefined);
       setError(err?.message || String(err));
     } finally {
       setStarting(false);
     }
   }, [
     clusterName,
+    target,
+    pin,
     gadgetImage,
     project.namespaces,
     project.id,
@@ -248,7 +290,7 @@ export default function ProjectGadgetTab({
     async (
       id: string,
       options: { notify?: StopNotify; retry?: () => void } = {}
-    ): Promise<void> => {
+    ): Promise<boolean> => {
       const notify = options.notify ?? 'success+error';
       const enqueue = enqueueSnackbarRef.current;
       const tt = tRef.current;
@@ -257,7 +299,7 @@ export default function ProjectGadgetTab({
       let failureMessage = '';
 
       try {
-        await requestWithTimeout({
+        await requestTarget(target, {
           cmd: 'stopInstance',
           data: { id },
         });
@@ -270,10 +312,10 @@ export default function ProjectGadgetTab({
       // stop call failed (e.g. transient network error), keep the local
       // entry around so the user can retry from the snackbar action.
       if (!failed) {
-        delete (instances as any)[id];
+        delete instances[id];
       }
 
-      if (notify === 'silent') return;
+      if (notify === 'silent') return !failed;
 
       if (failed) {
         enqueue(
@@ -299,7 +341,7 @@ export default function ProjectGadgetTab({
               : undefined,
           }
         );
-        return;
+        return false;
       }
 
       if (notify === 'success+error') {
@@ -307,23 +349,29 @@ export default function ProjectGadgetTab({
           variant: 'success',
         });
       }
+      return true;
     },
-    []
+    [target]
   );
 
   const stopGadget = useCallback(
     async (notify: StopNotify = 'success+error') => {
       const id = instanceRef.current;
-      if (!id) return;
-      // Capture id in the retry closure so it works even after we clear
-      // instanceRef below. Retry self-references for repeated failures
-      // and inherits the same notification policy.
-      const retry: () => void = () => {
-        stopAndRemoveGadget(id, { notify, retry });
+      if (!id) return false;
+      const stop = async (): Promise<boolean> => {
+        const stopped = await stopAndRemoveGadget(id, {
+          notify,
+          retry: () => {
+            void stop();
+          },
+        });
+        if (stopped && instanceRef.current === id) {
+          instanceRef.current = null;
+          setInstanceId(null);
+        }
+        return stopped;
       };
-      await stopAndRemoveGadget(id, { notify, retry });
-      instanceRef.current = null;
-      setInstanceId(null);
+      return stop();
     },
     [stopAndRemoveGadget]
   );
@@ -348,7 +396,9 @@ export default function ProjectGadgetTab({
   // collector winds down (including card switches inside the Insights
   // project tab).
   useEffect(() => {
+    mounted.current = true;
     return () => {
+      mounted.current = false;
       const id = instanceRef.current;
       if (!id) return;
       stopAndRemoveGadget(id, { notify: 'success+error' }).catch(() => {
@@ -404,6 +454,7 @@ export default function ProjectGadgetTab({
                 setTimedOut(false);
               }}
               clusterName={clusterName}
+              namespace={target.namespace}
               redeploy={deployModalMode === 'redeploy'}
               undeploy={deployModalMode === 'undeploy'}
             />
@@ -476,6 +527,7 @@ export default function ProjectGadgetTab({
               setDeployStatus(null);
             }}
             clusterName={clusterName}
+            namespace={target.namespace}
             redeploy={deployModalMode === 'redeploy'}
             undeploy={deployModalMode === 'undeploy'}
           />
@@ -554,8 +606,10 @@ export default function ProjectGadgetTab({
             onClick={async () => {
               // Restart: suppress the stop success toast (a new run
               // starts immediately) but still surface stop failures.
-              await stopGadget('error-only');
-              runGadget();
+              if ((await stopGadget('error-only')) && mounted.current) {
+                if (settingsChanged) pin(undefined);
+                else runGadget();
+              }
             }}
           >
             {t('Restart')}

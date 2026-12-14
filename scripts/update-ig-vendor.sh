@@ -3,7 +3,7 @@
 # Updates the vendored @inspektor-gadget/ig-desktop package.
 #
 # Usage:
-#   ./scripts/update-ig-vendor.sh                        # local copy (default: ../../../ig-desktop)
+#   ./scripts/update-ig-vendor.sh                        # local copy (default: sibling ../ig-desktop)
 #   ./scripts/update-ig-vendor.sh /path/to/ig-desktop    # local copy from explicit path
 #   ./scripts/update-ig-vendor.sh --release v0.3.3       # download from GitHub release
 #   ./scripts/update-ig-vendor.sh --release latest        # download latest release
@@ -22,7 +22,7 @@ rewrite_react_imports() {
   local react_src="$VENDOR_DIR/react/src"
 
   # Runtime imports: '@inspektor-gadget/frontend' → '../../dist-lib/ig-frontend.js'
-  for f in "$react_src"/index.ts "$react_src"/IGProvider.tsx; do
+  for f in "$react_src"/index.ts "$react_src"/IGProvider.tsx "$react_src"/SvelteWrapper.tsx; do
     if [[ -f "$f" ]]; then
       sed -i "s|from '@inspektor-gadget/frontend'|from '../../dist-lib/ig-frontend.js'|g" "$f"
     fi
@@ -34,17 +34,13 @@ rewrite_react_imports() {
   fi
 }
 
-check_svelte_version() {
-  local svelte_version="$1"
-  local plugin_svelte
-  plugin_svelte=$(node -e "console.log(require('$PLUGIN_DIR/package.json').dependencies?.svelte || 'unknown')" 2>/dev/null || echo "unknown")
-
-  echo ""
-  echo "Svelte version in source:  $svelte_version"
-  echo "Svelte version in plugin:  $plugin_svelte"
-  if [[ "$svelte_version" != "unknown" && "$plugin_svelte" != "unknown" && "$svelte_version" != "$plugin_svelte" ]]; then
-    echo "WARNING: Svelte versions differ! Update plugins/ig-desktop/package.json to match."
-    echo "The plugin's svelte dependency MUST exactly match the version used to compile ig-frontend.js."
+install_dependencies() {
+  cd "$PLUGIN_DIR"
+  if [[ -n "$1" ]]; then
+    # Match the compiler's runtime without changing the plugin's release pin or lockfile.
+    npm install --no-save "$1"
+  else
+    npm ci
   fi
 }
 
@@ -56,7 +52,7 @@ clean_vendor() {
 
 # --- Release mode ---
 
-update_from_release() {
+update_from_release() (
   local tag="$1"
 
   # Require gh CLI
@@ -93,21 +89,15 @@ update_from_release() {
 
   rewrite_react_imports
 
-  # Read Svelte version from metadata.json
-  local svelte_version="unknown"
+  local svelte_version=""
   if [[ -f "$VENDOR_DIR/metadata.json" ]]; then
-    svelte_version=$(node -e "console.log(require('$VENDOR_DIR/metadata.json').svelteVersion)" 2>/dev/null || echo "unknown")
+    svelte_version=$(node -p "require(process.argv[1]).svelteVersion || ''" "$VENDOR_DIR/metadata.json")
   fi
-  check_svelte_version "$svelte_version"
-
-  echo ""
-  echo "Running npm install..."
-  cd "$PLUGIN_DIR"
-  npm install
+  install_dependencies "${svelte_version:+svelte@$svelte_version}"
 
   echo ""
   echo "Done! Vendored from release $tag. Run 'npm run build' to verify."
-}
+)
 
 # --- Local copy mode ---
 
@@ -118,10 +108,12 @@ update_from_local() {
   # Validate source
   if [[ ! -f "$ig_frontend/dist-lib/ig-frontend.js" ]]; then
     echo "ERROR: $ig_frontend/dist-lib/ig-frontend.js not found."
-    echo "Run 'npm run build:lib' in $ig_frontend first."
+    echo "For desktop main, run 'npm ci && npm run build:lib' in $ig_frontend using Node 24 first."
     exit 1
   fi
 
+  local svelte_dir
+  svelte_dir=$(cd "$ig_frontend/node_modules/svelte" && pwd -P)
   echo "Source: $ig_frontend"
   echo "Target: $VENDOR_DIR"
   echo ""
@@ -133,14 +125,7 @@ update_from_local() {
   cp -r "$ig_frontend/dist-lib" "$VENDOR_DIR/dist-lib"
 
   # Copy react wrapper source files
-  echo "Copying react wrapper sources..."
-  for f in index.ts SvelteWrapper.tsx IGProvider.tsx; do
-    if [[ -f "$ig_frontend/react/src/$f" ]]; then
-      cp "$ig_frontend/react/src/$f" "$VENDOR_DIR/react/src/$f"
-    else
-      echo "WARNING: $ig_frontend/react/src/$f not found, skipping"
-    fi
-  done
+  cp -R "$ig_frontend/react/src/." "$VENDOR_DIR/react/src/"
 
   # Ensure package.json exists
   if [[ ! -f "$VENDOR_DIR/package.json" ]]; then
@@ -166,15 +151,7 @@ PKGJSON
 
   rewrite_react_imports
 
-  # Check Svelte version from source package.json
-  local svelte_version
-  svelte_version=$(node -e "console.log(require('$ig_frontend/package.json').devDependencies?.svelte || require('$ig_frontend/package.json').dependencies?.svelte || 'unknown')" 2>/dev/null || echo "unknown")
-  check_svelte_version "$svelte_version"
-
-  echo ""
-  echo "Running npm install..."
-  cd "$PLUGIN_DIR"
-  npm install
+  install_dependencies "$svelte_dir"
 
   echo ""
   echo "Done! Run 'npm run build' to verify."
@@ -189,5 +166,5 @@ if [[ "${1:-}" == "--release" ]]; then
   fi
   update_from_release "$2"
 else
-  update_from_local "${1:-../../../ig-desktop}"
+  update_from_local "${1:-$PLUGIN_DIR/../ig-desktop}"
 fi

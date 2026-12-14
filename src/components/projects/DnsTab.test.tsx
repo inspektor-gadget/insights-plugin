@@ -17,6 +17,7 @@ describe('DnsTab', () => {
 
     expect(projectGadgetTab).toHaveBeenCalledWith(
       expect.objectContaining({
+        gadgetImage: 'trace_dns',
         extraParams: {
           'operator.filter.filter': 'k8s.namespace==demo',
           'operator.oci.annotate': 'dns:views.defaults.mode=dns-network',

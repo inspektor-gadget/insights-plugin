@@ -319,7 +319,8 @@ export class MultiIGConnection implements IGConnection {
       ig.listGadgetInstances(
         instances => {
           succeeded++;
-          for (const inst of instances) {
+          // protojson omits empty repeated fields, so an empty pod can return undefined.
+          for (const inst of instances ?? []) {
             const id = (inst.id as string) || JSON.stringify(inst);
             // Prefer a non-running state over a running one on conflict,
             // same tie-break upstream uses (surfaces problems first).

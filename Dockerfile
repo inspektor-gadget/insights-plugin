@@ -6,7 +6,7 @@ ENV PATH="/usr/local/go/bin:${PATH}"
 
 WORKDIR /plugin
 COPY . .
-RUN npm ci && npm run build
+RUN node scripts/fetch-vendor-lib.mjs --force && npm ci && npm run build
 RUN npx --no-install headlamp-plugin extract . /plugin/extracted \
     && cp dist/main.wasm.gz /plugin/extracted/
 

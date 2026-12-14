@@ -49,6 +49,7 @@ type DummyConn struct {
 	w                     *KubeWebSocketWrapper
 	channelID             uint8
 	in                    chan []byte
+	grpc                  *grpc.ClientConn
 	client                api.GadgetManagerClient
 	instanceManagerClient api.GadgetInstanceManagerClient
 	remainder             []byte
@@ -75,6 +76,9 @@ func (c *DummyConn) Read(b []byte) (n int, err error) {
 }
 
 func (c *DummyConn) Write(b []byte) (n int, err error) {
+	if c.w.ws.Get("readyState").Int() != 1 { // WebSocket.OPEN
+		return 0, net.ErrClosed
+	}
 	// create new buffer
 	arrayBuffer := js.Global().Get("ArrayBuffer").New(len(b) + 1)
 	arrayView := js.Global().Get("Uint8Array").New(arrayBuffer)
@@ -129,6 +133,7 @@ func (c *DummyConn) Run(successCb func(), errorCb func(string)) {
 		}
 		return
 	}
+	c.grpc = conn
 	c.client = api.NewGadgetManagerClient(conn)
 	c.instanceManagerClient = api.NewGadgetInstanceManagerClient(conn)
 	if successCb != nil {
@@ -141,14 +146,18 @@ type KubeWebSocketWrapper struct {
 	conns   map[uint8]*DummyConn
 	onError js.Value
 	onReady js.Value
+	funcs   []js.Func
+}
+
+func (w *KubeWebSocketWrapper) bind(fn func(js.Value, []js.Value) any) js.Func {
+	f := js.FuncOf(fn)
+	w.funcs = append(w.funcs, f)
+	return f
 }
 
 func (w *KubeWebSocketWrapper) Run() {
 	w.ws.Set("binaryType", "arraybuffer")
-	onOpen := js.FuncOf(func(this js.Value, args []js.Value) any {
-		return nil
-	})
-	onMessage := js.FuncOf(func(this js.Value, args []js.Value) any {
+	onMessage := w.bind(func(this js.Value, args []js.Value) any {
 		arrayView := js.Global().Get("Uint8Array").New(args[0].Get("data"))
 		buf := make([]byte, arrayView.Get("length").Int())
 		js.CopyBytesToGo(buf, arrayView)
@@ -180,8 +189,25 @@ func (w *KubeWebSocketWrapper) Run() {
 		conn.in <- buf[1:] // skip first byte
 		return nil
 	})
-	w.ws.Call("addEventListener", "open", onOpen)
 	w.ws.Call("addEventListener", "message", onMessage)
+	var onClose js.Func
+	onClose = w.bind(func(this js.Value, args []js.Value) any {
+		w.ws.Call("removeEventListener", "message", onMessage)
+		w.ws.Call("removeEventListener", "close", onClose)
+		// Unblock pending RPCs on this socket only. Leaving Read blocked or
+		// gRPC retrying here would leak a client on every headless lookup.
+		for _, c := range w.conns {
+			close(c.in)
+			if c.grpc != nil {
+				go c.grpc.Close()
+			}
+		}
+		for _, f := range w.funcs {
+			f.Release()
+		}
+		return nil
+	})
+	w.ws.Call("addEventListener", "close", onClose)
 }
 
 func wrapWebSocket(this js.Value, args []js.Value) interface{} {
@@ -203,7 +229,7 @@ func wrapWebSocket(this js.Value, args []js.Value) interface{} {
 	jsjson := js.Global().Get("JSON")
 
 	// first param should be the callback function to which the result is sent, second is an optional error handler
-	res.Set("listGadgetInstances", js.FuncOf(func(this js.Value, args []js.Value) any {
+	res.Set("listGadgetInstances", wrapper.bind(func(this js.Value, args []js.Value) any {
 		returnError := func(str string) {
 			if len(args) > 1 {
 				args[1].Invoke(str)
@@ -219,7 +245,11 @@ func wrapWebSocket(this js.Value, args []js.Value) interface{} {
 		}
 
 		go func() {
-			instances, err := wrapper.conns[0].instanceManagerClient.ListGadgetInstances(context.Background(), &api.ListGadgetInstancesRequest{})
+			// A cancelled lookup can share a socket with an open view. Bound the
+			// RPC independently rather than closing that view's connection.
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			instances, err := wrapper.conns[0].instanceManagerClient.ListGadgetInstances(ctx, &api.ListGadgetInstancesRequest{})
 			if err != nil {
 				returnError("listing gadget instances: " + err.Error())
 				return
@@ -233,7 +263,7 @@ func wrapWebSocket(this js.Value, args []js.Value) interface{} {
 
 	// first param to getGadgetInfo is the GetGadgetInfoRequest, second the callback to which the result is sent
 	// and third is an optional callback that is called with an error
-	res.Set("getGadgetInfo", js.FuncOf(func(this js.Value, args []js.Value) any {
+	res.Set("getGadgetInfo", wrapper.bind(func(this js.Value, args []js.Value) any {
 		if len(args) < 2 {
 			fmt.Println("expected at least two arguments")
 			return false
@@ -273,7 +303,7 @@ func wrapWebSocket(this js.Value, args []js.Value) interface{} {
 		return true
 	}))
 
-	res.Set("createGadgetInstance", js.FuncOf(func(this js.Value, args []js.Value) any {
+	res.Set("createGadgetInstance", wrapper.bind(func(this js.Value, args []js.Value) any {
 		if len(args) < 2 {
 			fmt.Println("expected at least two arguments")
 			return false
@@ -315,7 +345,7 @@ func wrapWebSocket(this js.Value, args []js.Value) interface{} {
 		return true
 	}))
 
-	res.Set("deleteGadgetInstance", js.FuncOf(func(this js.Value, args []js.Value) any {
+	res.Set("deleteGadgetInstance", wrapper.bind(func(this js.Value, args []js.Value) any {
 		if len(args) < 2 {
 			fmt.Println("expected at least two arguments")
 			return false
@@ -489,7 +519,7 @@ func wrapWebSocket(this js.Value, args []js.Value) interface{} {
 			}()
 
 			ctrl := js.Global().Get("Object").New()
-			ctrl.Set("stop", js.FuncOf(func(this js.Value, args []js.Value) any {
+			ctrl.Set("stop", wrapper.bind(func(this js.Value, args []js.Value) any {
 				err = cli.Send(&api.GadgetControlRequest{Event: &api.GadgetControlRequest_StopRequest{}})
 				if err != nil {
 					returnError(err.Error())
@@ -503,7 +533,7 @@ func wrapWebSocket(this js.Value, args []js.Value) interface{} {
 	}
 
 	// first param to runGadget is the GadgetRunRequest, second an object with callback definitions
-	res.Set("runGadget", js.FuncOf(run(RunModeDefault)))
-	res.Set("attachGadgetInstance", js.FuncOf(run(RunModeAttach)))
+	res.Set("runGadget", wrapper.bind(run(RunModeDefault)))
+	res.Set("attachGadgetInstance", wrapper.bind(run(RunModeAttach)))
 	return res
 }

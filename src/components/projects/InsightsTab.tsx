@@ -1,10 +1,10 @@
 import { Icon } from '@iconify/react';
 import { useTranslation } from '@kinvolk/headlamp-plugin/lib';
 import { Alert, Box, Button, CircularProgress, Paper, Typography } from '@mui/material';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useIGTarget } from '../../hooks/useIGSetup';
 import { INSIGHTS_TAB_LABEL } from '../../index';
 import { checkDeploymentStatus } from '../../utils/api-request';
-import { resetConnection } from '../../utils/shared-connection';
 import DeployModal from '../DeployModal';
 import DnsTab from './DnsTab';
 import NetworkTab from './NetworkTab';
@@ -64,43 +64,35 @@ export default function InsightsTab({ project }: InsightsTabProps) {
   const [error, setError] = useState<string | null>(null);
   const [deployOpen, setDeployOpen] = useState(false);
 
-  const clusterName = project.clusters[0];
+  const target = useIGTarget(project.clusters[0] || '');
+  const clusterName = target.cluster;
+  const checkId = useRef(0);
 
   const checkStatus = useCallback(async () => {
     if (!clusterName) return;
+    const id = ++checkId.current;
     setLoading(true);
     setError(null);
     try {
-      const res = await checkDeploymentStatus(clusterName);
-      setDeployed(res.deployed);
+      const res = await checkDeploymentStatus(target);
+      if (id === checkId.current) setDeployed(res.deployed);
     } catch (err: any) {
-      setError(err?.message || String(err));
+      if (id === checkId.current) setError(err?.message || String(err));
     } finally {
-      setLoading(false);
+      if (id === checkId.current) setLoading(false);
     }
-  }, [clusterName]);
+  }, [clusterName, target]);
 
   useEffect(() => {
     checkStatus();
+    return () => {
+      ++checkId.current;
+    };
   }, [checkStatus]);
 
-  const handleModalClose = async () => {
+  const handleModalClose = () => {
     setDeployOpen(false);
-    // Re-check deployment. If IG is now deployed, reset the shared WS connection
-    // so that ProjectGadgetTab gets a fresh adapter that can find the new gadget pod.
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await checkDeploymentStatus(clusterName);
-      if (res.deployed && !deployed) {
-        resetConnection();
-      }
-      setDeployed(res.deployed);
-    } catch (err: any) {
-      setError(err?.message || String(err));
-    } finally {
-      setLoading(false);
-    }
+    checkStatus();
   };
 
   // Reset to landing when the user clicks the "Insights (Preview)" tab while already on it.
@@ -176,6 +168,7 @@ export default function InsightsTab({ project }: InsightsTabProps) {
             open={deployOpen}
             onClose={handleModalClose}
             clusterName={clusterName}
+            namespace={target.namespace}
             redeploy={false}
             undeploy={false}
           />

@@ -14,10 +14,9 @@ const igFrontendDir = path.resolve(__dirname, 'node_modules/@inspektor-gadget/ig
 
 /**
  * Vite plugin that:
- * 1. Resolves bare `@inspektor-gadget/frontend` imports to the pre-built library JS.
+ * 1. Resolves packaged IG frontend imports to the pre-built library JS.
  * 2. Externalizes Monaco chunk files from the IG library.
- * 3. Inlines the filter worker as a Blob URL so it works in the Headlamp plugin context
- *    (where import.meta.url doesn't point to a real module directory).
+ * 3. Inlines IG workers as Blob URLs because Headlamp loads plugins via `new Function`.
  */
 function resolveIGFrontend() {
   return {
@@ -51,15 +50,13 @@ function resolveIGFrontend() {
         return { id: source, external: true };
       }
 
-      // Externalize Monaco-related sibling chunks from dist-lib
+      // Only Monaco is optional; the locale chunks must ship inside Headlamp's UMD bundle.
       if (
         importer &&
         importer.includes(path.join('dist-lib', '')) &&
         isIGImporter &&
-        !source.startsWith('@') &&
-        !source.startsWith('svelte') &&
-        source.endsWith('.js') &&
-        source.startsWith('./')
+        source.startsWith('./monaco-') &&
+        source.endsWith('.js')
       ) {
         return { id: source, external: true };
       }
@@ -67,30 +64,14 @@ function resolveIGFrontend() {
       return null;
     },
 
-    /**
-     * Inline web worker files referenced via `new URL("…worker…", import.meta.url)`.
-     *
-     * The pre-built ig-frontend.js contains:
-     *   new Worker(new URL("/assets/filter.worker-….js", import.meta.url), {type:"module"})
-     *
-     * Rollup detects `new URL(…, import.meta.url)` and tries to add the target as an
-     * entry module — which fails because the file path doesn't exist relative to the
-     * plugin's build root. Even if it resolved, `import.meta.url` is meaningless in the
-     * Headlamp plugin context (loaded via `new Function`).
-     *
-     * Fix: read the worker source from dist-lib/assets/ and replace the `new URL(…)`
-     * with `URL.createObjectURL(new Blob([…]))`. The worker is a small self-contained
-     * IIFE (no imports), so this works perfectly.
-     */
     transform(code, id) {
       if (!id.includes('ig-frontend')) return null;
 
       const assetsDir = path.join(igFrontendDir, 'dist-lib', 'assets');
       let transformed = code;
 
-      // Match: new URL(/* @vite-ignore */ "/assets/<name>.worker-<hash>.js", import.meta.url)
-      // The @vite-ignore comment is optional.
-      const workerUrlRe = /new\s+URL\(\s*(?:\/\*[^]*?\*\/\s*)?"([^"]*\.worker[^"]*)"\s*,\s*(?:""\s*\+\s*)?import\.meta\.url\s*\)/g;
+      // Vite emits either a URL or its .href; createObjectURL already returns a string.
+      const workerUrlRe = /new\s+URL\(\s*(?:\/\*[^]*?\*\/\s*)?"([^"]*\.worker[^"]*)"\s*,\s*(?:""\s*\+\s*)?import\.meta\.url\s*\)(?:\.href)?/g;
 
       transformed = transformed.replace(workerUrlRe, (match, workerPath) => {
         // workerPath is e.g. "/assets/filter.worker-CtZqczPL.js"

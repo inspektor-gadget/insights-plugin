@@ -17,6 +17,7 @@ describe('NetworkTab', () => {
 
     expect(projectGadgetTab).toHaveBeenCalledWith(
       expect.objectContaining({
+        gadgetImage: 'trace_tcp',
         extraParams: {
           'operator.filter.filter': 'k8s.namespace==demo',
         },

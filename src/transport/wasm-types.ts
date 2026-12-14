@@ -64,6 +64,11 @@ export interface IGConnection {
   ) => { stop: () => void };
 }
 
+export interface PortForwardSocket extends EventTarget {
+  readonly readyState: number;
+  send(data: ArrayBuffer): void;
+}
+
 declare global {
   interface Window {
     Go: new () => {
@@ -72,6 +77,6 @@ declare global {
       importObject: WebAssembly.Imports;
       run(instance: WebAssembly.Instance): Promise<void>;
     };
-    wrapWebSocket: (socket: WebSocket, callbacks: WrapWebSocketCallbacks) => IGConnection;
+    wrapWebSocket: (socket: PortForwardSocket, callbacks: WrapWebSocketCallbacks) => IGConnection;
   }
 }

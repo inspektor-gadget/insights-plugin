@@ -1,311 +1,384 @@
-/**
- * Singleton transport connection for the IG frontend library.
- *
- * All IG pages share a single connection so that gadget events (type 2 info,
- * type 3/6 data, type 4 logs, type 5 stop) persist across page navigations.
- * Without this, navigating from the GadgetRunnerPage to the GadgetViewPage
- * would close the old connection (losing the gadget's event subscriptions)
- * and open a new one that has no context about the running gadget.
- *
- * Supports two transports selected at build time via VITE_TRANSPORT:
- * - "wasm": WasmTransportAdapter (K8s direct via Go WASM binary)
- * - default: WebSocketAdapter (Headlamp backend /api/ig/ws)
- *
- * Includes auto-reconnect with exponential backoff.
- */
-import { apiService, initializeIG, WebSocketAdapter } from '@inspektor-gadget/ig-desktop/frontend';
-import { getGadgetNamespace } from './plugin-config';
+import { initializeIG, instances, WebSocketAdapter } from '@inspektor-gadget/ig-desktop/frontend';
+import { WasmTransportAdapter } from '../transport/wasm-adapter';
 
-const IS_WASM = import.meta.env.VITE_TRANSPORT === 'wasm';
+export interface IGTarget {
+  readonly cluster: string;
+  readonly namespace: string;
+}
 
-// Minimal adapter interface (both WebSocketAdapter and WasmTransportAdapter conform)
 interface TransportAdapter {
   connect(): Promise<void>;
   send(message: string): void;
   onMessage(handler: (message: string) => void): void;
   onConnectionChange(handler: (connected: boolean) => void): void;
   disconnect(): void;
-  readonly connected: boolean;
-  /**
-   * Optional active health probe. Only the WASM adapter implements this
-   * (see WasmTransportAdapter.checkHealth) — it performs a real round trip
-   * per pod to detect a "zombie" port-forward socket that never fires
-   * `onerror`/`onclose`. When absent, startPing() falls back to the
-   * synthetic 'helo' request/timeout race.
-   */
   checkHealth?(): Promise<boolean>;
 }
 
-/**
- * Lazy wrapper around WasmTransportAdapter. Created synchronously so that
- * getSharedConnection() stays sync, but defers the dynamic import to connect()
- * time. This ensures the WASM adapter code is tree-shaken from the default build.
- */
-class LazyWasmAdapter implements TransportAdapter {
-  private inner: TransportAdapter | null = null;
-  private clusterName: string;
-  private _messageHandler: ((message: string) => void) | null = null;
-  private _connectionHandler: ((connected: boolean) => void) | null = null;
-
-  constructor(clusterName: string) {
-    this.clusterName = clusterName;
-  }
-
-  get connected(): boolean {
-    return this.inner?.connected ?? false;
-  }
-
-  async connect(): Promise<void> {
-    if (!this.inner) {
-      const { WasmTransportAdapter } = await import('../transport/wasm-adapter');
-      this.inner = new WasmTransportAdapter(this.clusterName);
-      // Replay handlers that were set before connect()
-      if (this._messageHandler) this.inner.onMessage(this._messageHandler);
-      if (this._connectionHandler) this.inner.onConnectionChange(this._connectionHandler);
-    }
-    return this.inner.connect();
-  }
-
-  send(message: string): void {
-    this.inner?.send(message);
-  }
-
-  onMessage(handler: (message: string) => void): void {
-    this._messageHandler = handler;
-    this.inner?.onMessage(handler);
-  }
-
-  onConnectionChange(handler: (connected: boolean) => void): void {
-    this._connectionHandler = handler;
-    this.inner?.onConnectionChange(handler);
-  }
-
-  disconnect(): void {
-    this.inner?.disconnect();
-    this.inner = null;
-  }
-
-  /**
-   * Returns true when there's no inner adapter yet (nothing to fail a
-   * health check on — avoids tripping a spurious reconnect before the
-   * first `connect()` has ever run) or delegates to it otherwise.
-   */
-  async checkHealth(): Promise<boolean> {
-    if (!this.inner) return true;
-    return (await this.inner.checkHealth?.()) ?? true;
-  }
+interface Command {
+  cmd: string;
+  data?: Record<string, unknown>;
 }
 
-let adapter: TransportAdapter | null = null;
-let currentCluster: string | undefined;
-let currentNamespace: string | undefined;
-let connectedState = false;
-const listeners = new Set<(connected: boolean) => void>();
-
-let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-let reconnectAttempt = 0;
-const MAX_RECONNECT_DELAY = 30_000; // 30s cap
-
-// --- Keepalive ping ---
-const PING_INTERVAL_MS = 30_000;
-const PING_TIMEOUT_MS = 5_000;
-let pingTimer: ReturnType<typeof setInterval> | null = null;
-
-function startPing() {
-  stopPing();
-  pingTimer = setInterval(() => {
-    if (!adapter || !connectedState) return;
-
-    if (adapter.checkHealth) {
-      // WASM transport: perform a real per-pod round trip instead of the
-      // WASM bridge's synthetic 'helo' reply, which can never detect a
-      // zombie port-forward socket (see WasmTransportAdapter.checkHealth).
-      // checkHealth() itself prunes dead pods and, if every pod turns out
-      // dead, tears the adapter down and fires onConnectionChange(false)
-      // (which schedules a reconnect) — so there's nothing extra to do here
-      // beyond surfacing unexpected errors.
-      adapter.checkHealth().catch(err => {
-        console.warn('[IG] Health check failed:', err);
-      });
-      return;
-    }
-
-    const pingReq = (apiService as any).request({ cmd: 'helo' });
-    const timeout = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('ping timeout')), PING_TIMEOUT_MS)
-    );
-    Promise.race([pingReq, timeout]).catch(() => {
-      console.warn('[IG] Ping timeout — forcing reconnect');
-      // Note: don't null out `adapter` here — handleConnectionChange(false)
-      // already calls scheduleReconnect(), which needs a live `adapter`
-      // reference to call adapter.connect() on when its timer fires. Nulling
-      // it here would permanently break reconnection (the timer would find
-      // adapter === null and silently do nothing).
-      handleConnectionChange(false);
-      adapter?.disconnect();
-    });
-  }, PING_INTERVAL_MS);
+interface CommandReply {
+  id?: string;
+  deploymentId?: string;
+  gadgetInstances?: unknown;
 }
 
-function stopPing() {
-  if (pingTimer) {
-    clearInterval(pingTimer);
-    pingTimer = null;
-  }
+interface Pending {
+  send(): void;
+  resolve(data: unknown): void;
+  reject(error: Error): void;
 }
 
-/**
- * Reject all pending ApiService requests so callers get an error
- * instead of hanging forever when the connection drops.
- */
-function flushPendingRequests() {
-  const pending = (apiService as any).requests;
-  if (pending) {
-    for (const [reqID, req] of Object.entries(pending)) {
-      (req as any).reject?.(new Error('Connection lost'));
-      delete pending[reqID];
-    }
-  }
+const IS_WASM = import.meta.env.VITE_TRANSPORT === 'wasm';
+const connections = new Map<string, TargetConnection>();
+let nextConnection = 0;
+
+// IG Desktop indexes instances globally. Scope its display IDs to the connection,
+// and keep the original wire ID for commands issued by its embedded components.
+interface RunOwner {
+  target: IGTarget;
+  wireId: string;
+}
+const running = new Map<string, RunOwner>();
+const displayed = new WeakMap<object, RunOwner>();
+function ownerOf(id: unknown) {
+  if (typeof id === 'string') return running.get(id) ?? displayed.get(instances[id]);
+}
+export function getInstanceTarget(instanceID: string): IGTarget | undefined {
+  return ownerOf(instanceID)?.target;
 }
 
 function buildWsUrl(): string {
-  let host = window.location.host;
-  let protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-
-  // In Electron, the app loads from file:// so window.location.host is empty.
-  if (!host || window.location.protocol === 'file:') {
-    const port = (window as any).headlampBackendPort || 4466;
-    host = `localhost:${port}`;
-    protocol = 'ws:';
+  if (!window.location.host || window.location.protocol === 'file:') {
+    const port: unknown = Reflect.get(window, 'headlampBackendPort');
+    return `ws://localhost:${port || 4466}/api/ig/ws`;
   }
-
-  return `${protocol}//${host}/api/ig/ws`;
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}/api/ig/ws`;
 }
 
-function scheduleReconnect() {
-  if (reconnectTimer || !adapter) return;
-  const delay = Math.min(1000 * 2 ** reconnectAttempt, MAX_RECONNECT_DELAY);
-  reconnectAttempt++;
-  console.log(`[IG] Reconnecting in ${delay}ms (attempt ${reconnectAttempt})...`);
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    if (adapter && !connectedState) {
-      adapter.connect();
-    }
-  }, delay);
-}
+class TargetConnection {
+  private prefix = `ig-${++nextConnection}-`;
+  private nextRequest = 0;
+  private adapter?: TransportAdapter;
+  private connected = false;
+  private pending = new Map<string, Pending>();
+  private listeners = new Set<(connected: boolean) => void>();
+  private runs = new Map<string, string>(); // wire ID → URL-safe display ID
+  private starting = 0;
+  private beforeAck = new Map<string, string[]>();
+  private deployments = new Set<string>();
+  private reconnect?: ReturnType<typeof setTimeout>;
+  private attempt = 0;
+  private ping?: ReturnType<typeof setInterval>;
 
-function handleConnectionChange(connected: boolean) {
-  connectedState = connected;
-  if (connected) {
-    reconnectAttempt = 0;
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-    startPing();
-  } else {
-    stopPing();
-    flushPendingRequests();
-    scheduleReconnect();
-  }
-  listeners.forEach(cb => cb(connected));
-}
+  constructor(private key: string, private target: IGTarget, private wasm: boolean) {}
 
-/**
- * Returns the shared transport adapter, creating it on first call.
- * Also calls initializeIG() once to wire up the IG message router.
- *
- * @param clusterName - Required in WASM mode (identifies which cluster's
- *   gadget pod to port-forward to). Ignored in WebSocket mode.
- */
-export function getSharedConnection(clusterName?: string): TransportAdapter {
-  if (IS_WASM && adapter && clusterName) {
-    const desiredNamespace = getGadgetNamespace(clusterName);
-    if (clusterName !== currentCluster || desiredNamespace !== currentNamespace) {
-      // Cluster or configured namespace changed in WASM mode — tear down and recreate.
-      // Clear reconnect timer first to prevent it from firing on the stale adapter.
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-      reconnectAttempt = 0;
-      adapter.disconnect();
-      adapter = null;
-      connectedState = false;
-    }
+  subscribe(callback: (connected: boolean) => void) {
+    this.listeners.add(callback);
+    callback(this.connected);
+    this.open();
+    return () => {
+      this.listeners.delete(callback);
+      this.releaseIfIdle();
+    };
   }
 
-  if (adapter) return adapter;
-
-  if (IS_WASM && clusterName) {
-    currentCluster = clusterName;
-    currentNamespace = getGadgetNamespace(clusterName);
-    adapter = new LazyWasmAdapter(clusterName);
-  } else {
-    adapter = new WebSocketAdapter(buildWsUrl());
+  private releaseIfIdle() {
+    if (this.listeners.size || this.pending.size || this.runs.size || this.deployments.size) return;
+    if (connections.get(this.key) !== this) return;
+    connections.delete(this.key);
+    if (this.adapter || this.reconnect) this.close();
   }
 
-  // Intercept onConnectionChange so that both the IG library's internal
-  // handler AND our React subscriber callbacks are notified, and we can
-  // trigger reconnection on disconnect.
-  const origSetter = adapter.onConnectionChange.bind(adapter);
-  adapter.onConnectionChange = (handler: (connected: boolean) => void) => {
-    origSetter((connected: boolean) => {
-      handler(connected);
-      handleConnectionChange(connected);
+  private open() {
+    if (this.adapter || this.reconnect) return;
+    const adapter: TransportAdapter = this.wasm
+      ? new WasmTransportAdapter(this.target)
+      : new WebSocketAdapter(buildWsUrl());
+    this.adapter = adapter;
+    adapter.onMessage(message => {
+      if (this.adapter === adapter) this.receive(message);
     });
-  };
+    adapter.onConnectionChange(connected => {
+      if (this.adapter !== adapter) return;
+      if (!connected) {
+        this.close();
+        return;
+      }
+      this.connected = true;
+      this.attempt = 0;
+      adapter.send(JSON.stringify({ cmd: 'helo' }));
+      this.ping = setInterval(() => {
+        const probe = adapter.checkHealth
+          ? adapter.checkHealth()
+          : this.request({ cmd: 'helo' }, undefined, 5000);
+        probe.catch(() => {
+          if (this.adapter === adapter) this.close();
+        });
+      }, 30_000);
+      this.pending.forEach(req => req.send());
+      this.listeners.forEach(cb => cb(true));
+    });
+    adapter.connect().catch(error => {
+      if (this.adapter === adapter) this.close(asError(error));
+    });
+  }
 
+  close(error = new Error('Insights connection lost')) {
+    this.connected = false;
+    clearInterval(this.ping);
+    clearTimeout(this.reconnect);
+    this.reconnect = undefined;
+    const adapter = this.adapter;
+    this.adapter = undefined;
+    adapter?.disconnect();
+    for (const id of this.runs.values()) {
+      running.delete(id);
+      emitToUI?.(JSON.stringify({ type: 5, instanceID: id }));
+    }
+    this.runs.clear();
+    this.deployments.clear();
+    this.pending.forEach(req => req.reject(error));
+    this.listeners.forEach(cb => cb(false));
+    if (this.listeners.size) {
+      this.reconnect = setTimeout(() => {
+        this.reconnect = undefined;
+        this.open();
+      }, Math.min(1000 * 2 ** this.attempt++, 30_000));
+    } else {
+      this.releaseIfIdle();
+    }
+  }
+
+  private receive(message: string) {
+    const msg = JSON.parse(message);
+    if (msg.type === 1) {
+      const pending = this.pending.get(msg.reqID);
+      if (msg.success) pending?.resolve(msg.data);
+      else pending?.reject(asError(msg.error));
+      return;
+    }
+    if (typeof msg.instanceID === 'string') {
+      if (msg.environmentID && msg.environmentID !== this.target.cluster) return;
+      const wireId = msg.instanceID;
+      const id = this.runs.get(wireId);
+      if (!id) {
+        // The backend can send metadata before acknowledging a server-assigned
+        // run ID. Publish it only if this target's request claims that ID.
+        if (this.starting) {
+          const buffered = this.beforeAck.get(wireId);
+          if (buffered) buffered.push(message);
+          else this.beforeAck.set(wireId, [message]);
+        }
+        return;
+      }
+      msg.instanceID = id;
+      emitToUI?.(JSON.stringify(msg));
+      if (msg.type === 2 && instances[id]) {
+        displayed.set(instances[id], { target: this.target, wireId });
+      }
+      if (msg.type === 5) {
+        running.delete(id);
+        this.runs.delete(wireId);
+        this.releaseIfIdle();
+      }
+    } else if (msg.type >= 200 && msg.type <= 202) {
+      const data = typeof msg.data === 'string' ? JSON.parse(msg.data) : msg.data ?? msg;
+      const wireId = data.deploymentId;
+      if (!this.deployments.has(wireId)) return;
+      emitToUI?.(JSON.stringify({ ...msg, data: { ...data, deploymentId: this.prefix + wireId } }));
+      if (msg.type !== 200) {
+        this.deployments.delete(wireId);
+        this.releaseIfIdle();
+      }
+    } else if (msg.data?.id === this.target.cluster) {
+      emitToUI?.(message);
+    }
+  }
+
+  request(command: Command, signal?: AbortSignal, timeoutMs = 15_000): Promise<CommandReply> {
+    const reqID = String(++this.nextRequest);
+    const startsRun = command.cmd === 'runGadget' || command.cmd === 'attachInstance';
+    if (startsRun) this.starting++;
+    return new Promise((resolve, reject) => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        this.pending.delete(reqID);
+        if (startsRun && --this.starting === 0) this.beforeAck.clear();
+        this.releaseIfIdle();
+      };
+      const fail = (error: Error) => {
+        finish();
+        reject(error);
+      };
+      const abort = () => fail(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+      const timer = setTimeout(() => fail(new Error('Insights request timed out')), timeoutMs);
+      const req: Pending = {
+        send: () => {
+          try {
+            this.adapter!.send(JSON.stringify({ ...command, reqID }));
+          } catch (error) {
+            fail(asError(error));
+          }
+        },
+        resolve: data => {
+          if (!isCommandReply(data)) {
+            return fail(new Error(`Invalid Insights response for ${command.cmd}`));
+          }
+          if (startsRun) {
+            const wireId = data.id ?? command.data?.id;
+            if (typeof wireId !== 'string') return fail(new Error('Missing Insights instance ID'));
+            const id = this.prefix + reqID;
+            data.id = id;
+            this.runs.set(wireId, id);
+            running.set(id, { target: this.target, wireId });
+            this.beforeAck.get(wireId)?.forEach(message => this.receive(message));
+            this.beforeAck.delete(wireId);
+          } else if (command.cmd === 'deployIG' && typeof data.deploymentId === 'string') {
+            this.deployments.add(data.deploymentId);
+            data.deploymentId = this.prefix + data.deploymentId;
+          }
+          finish();
+          resolve(data);
+        },
+        reject: fail,
+      };
+      this.pending.set(reqID, req);
+      if (signal?.aborted) return abort();
+      signal?.addEventListener('abort', abort, { once: true });
+      if (this.connected) req.send();
+      else this.open();
+    });
+  }
+}
+
+function asError(error: unknown) {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+function isCommandReply(value: unknown): value is CommandReply {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    (!('id' in value) || typeof value.id === 'string') &&
+    (!('deploymentId' in value) || typeof value.deploymentId === 'string')
+  );
+}
+
+function keyFor({ cluster, namespace }: IGTarget, wasm: boolean) {
+  return JSON.stringify([cluster, namespace, wasm]);
+}
+
+function connection(target: IGTarget, wasm = IS_WASM) {
+  const key = keyFor(target, wasm);
+  let entry = connections.get(key);
+  if (!entry) {
+    entry = new TargetConnection(key, { ...target }, wasm);
+    connections.set(key, entry);
+  }
+  return entry;
+}
+
+// The vendor owns one ApiService and one event router. Install one logical
+// adapter for its lifetime; a physical disconnect is never a global disconnect.
+let emitToUI: ((message: string) => void) | undefined;
+function initializeUI() {
+  if (emitToUI) return;
+  let status: (connected: boolean) => void;
   initializeIG({
-    adapter: adapter as any,
-    onNavigate: (url: string) => {
-      console.log('[IG] Navigation request:', url);
+    adapter: {
+      connected: true,
+      onMessage: (cb: (message: string) => void) => (emitToUI = cb),
+      onConnectionChange: (cb: (connected: boolean) => void) => (status = cb),
+      connect: async () => status(true),
+      disconnect: () => status(false),
+      send(message: string) {
+        const { cmd, data, reqID } = JSON.parse(message);
+        if (cmd === 'helo' && !reqID) return; // physical adapters handshake individually
+        const owner = ownerOf(data?.id);
+        const cluster = data?.kubeContext ?? data?.clusterName;
+        // getChartValues is an instance-independent read from the legacy backend.
+        const target =
+          owner?.target ??
+          (cluster || cmd === 'getChartValues'
+            ? { cluster: cluster || '', namespace: data?.namespace || '' }
+            : undefined);
+        if (!target) throw new Error(`Cannot determine the Insights target for ${cmd}`);
+        const response = (success: boolean, value: unknown) =>
+          emitToUI?.(
+            JSON.stringify({
+              type: 1,
+              reqID,
+              success,
+              ...(success ? { data: value } : { error: String(value) }),
+            })
+          );
+        requestTarget(target, { cmd, data }).then(
+          value => response(true, value),
+          err => response(false, err)
+        );
+      },
     },
   });
-
-  return adapter;
 }
 
-/**
- * Subscribe to connection status changes.
- * The callback is invoked immediately with the current status,
- * then on every subsequent change.
- * Returns an unsubscribe function.
- */
-export function subscribeConnectionStatus(callback: (connected: boolean) => void): () => void {
-  listeners.add(callback);
-  callback(connectedState);
-  return () => {
-    listeners.delete(callback);
-  };
+export function subscribeConnectionStatus(
+  target: IGTarget,
+  callback: (connected: boolean) => void
+) {
+  initializeUI();
+  return connection(target).subscribe(callback);
 }
 
-/**
- * Force a fresh connection attempt. Tears down the existing adapter so that
- * the next getSharedConnection() call creates a new one and connect() starts
- * from scratch (new pod discovery, new port-forward, etc.).
- *
- * Use this after deploying IG in WASM mode — the initial connect may have
- * failed because there was no gadget pod, and the reconnect loop doesn't
- * start when connect() never succeeds.
- */
-export function resetConnection(): void {
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
+export function requestTarget(target: IGTarget, command: Command): Promise<CommandReply> {
+  initializeUI();
+  let data = command.data;
+  if (command.cmd === 'stopInstance' || command.cmd === 'detachInstance') {
+    const id = data?.id;
+    const owner = ownerOf(id);
+    if (
+      typeof id !== 'string' ||
+      !owner ||
+      owner.target.cluster !== target.cluster ||
+      owner.target.namespace !== target.namespace
+    ) {
+      return Promise.reject(new Error('Instance does not belong to this Insights target'));
+    }
+    // A buffered, completed run has nothing to stop. A fresh connection may
+    // already be using the same backend ID; never send an old view's stop there.
+    if (!running.has(id)) return Promise.resolve({});
+    data = { ...data, id: owner.wireId };
   }
-  reconnectAttempt = 0;
-  stopPing();
-  flushPendingRequests();
-  if (adapter) {
-    adapter.disconnect();
-    adapter = null;
+  if (!IS_WASM && target.cluster) {
+    data = { ...data, clusterName: target.cluster, namespace: target.namespace };
   }
-  currentCluster = undefined;
-  currentNamespace = undefined;
-  if (connectedState) {
-    connectedState = false;
-    listeners.forEach(cb => cb(false));
+  return connection(target).request({ ...command, data });
+}
+
+export function resetConnection(target: IGTarget) {
+  connections.get(keyFor(target, IS_WASM))?.close();
+  if (!IS_WASM) connections.get(keyFor(target, true))?.close();
+}
+
+export async function listInstances(
+  target: IGTarget,
+  signal: AbortSignal
+): Promise<Record<string, unknown>[]> {
+  // The legacy backend doesn't guarantee agent-namespace selection for this
+  // command. Always use the directly targeted pod connection for headless reads.
+  const result = await connection(target, true).request({ cmd: 'listInstances' }, signal);
+  const rows = result.gadgetInstances;
+  if (
+    !Array.isArray(rows) ||
+    rows.some(row => !row || typeof row !== 'object' || Array.isArray(row))
+  ) {
+    throw new Error('Invalid Insights instance list');
   }
+  return rows;
 }

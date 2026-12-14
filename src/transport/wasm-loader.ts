@@ -5,7 +5,6 @@
  * instantiates the WebAssembly module, and starts the Go runtime.
  * After initialization, `window.wrapWebSocket` becomes globally available.
  */
-import './wasm-exec.js';
 
 const PLUGIN_NAME = 'insights-plugin';
 
@@ -80,6 +79,8 @@ export async function loadWasm(): Promise<void> {
 
   loadPromise = (async () => {
     try {
+      // Installing Go's global browser runtime is only needed by this transport.
+      await import('./wasm-exec.js');
       console.log('[IG WASM] Fetching WASM binary...');
       const response = await fetchWasmWithFallback();
       const gzipped = await response.arrayBuffer();

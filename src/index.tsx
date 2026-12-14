@@ -11,6 +11,8 @@ import { Box, Stack, TextField, Typography } from '@mui/material';
 import GadgetRunnerPage from './components/GadgetRunnerPage';
 import GadgetViewPage from './components/GadgetViewPage';
 import InsightsTab from './components/projects/InsightsTab';
+import { registerInsightsTools } from './frontend-tools';
+import { GADGET_RUNNER_ROUTE, GADGET_VIEW_ROUTE } from './utils/headlamp-routes';
 import {
   DEFAULT_GADGET_NAMESPACE,
   PLUGIN_NAME,
@@ -90,7 +92,7 @@ registerPluginSettings(PLUGIN_NAME, Settings);
 registerRoute({
   path: '/ig',
   sidebar: 'inspektor-gadget',
-  name: 'ig-runner',
+  name: GADGET_RUNNER_ROUTE,
   exact: true,
   component: GadgetRunnerPage,
   isFullWidth: true,
@@ -99,11 +101,14 @@ registerRoute({
 registerRoute({
   path: '/ig/instance/:instanceID',
   sidebar: 'inspektor-gadget',
-  name: 'ig-gadget-view',
+  name: GADGET_VIEW_ROUTE,
   exact: true,
   component: GadgetViewPage,
   isFullWidth: true,
 });
+
+const unregisterInsightsTools = registerInsightsTools();
+import.meta.hot?.dispose(unregisterInsightsTools);
 
 // --- Project Details Tabs ---
 

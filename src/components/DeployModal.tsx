@@ -9,6 +9,7 @@ interface DeployModalProps {
   open: boolean;
   onClose: () => void;
   clusterName: string;
+  namespace: string;
   redeploy: boolean;
   undeploy: boolean;
 }
@@ -22,6 +23,7 @@ export default function DeployModal({
   open,
   onClose,
   clusterName,
+  namespace,
   redeploy,
   undeploy,
 }: DeployModalProps) {
@@ -33,6 +35,7 @@ export default function DeployModal({
         open={open}
         onClose={onClose}
         clusterName={clusterName}
+        namespace={namespace}
         redeploy={redeploy}
         undeploy={undeploy}
       />
